@@ -76,6 +76,8 @@ set "ALERT_FILE=%~dp0app\.peak_alert"
 set "PROFILE_FILE=%~dp0participant.json"
 set "SKIPPED_SETUP=0"
 set "PEAK_ALERT=0"
+set "UPDATE_CHECKED=0"
+set "UPDATE_VER="
 set "UI_LANG="
 if exist "!LANG_FILE!" (
     for /f "usebackq tokens=1 delims= " %%L in ("!LANG_FILE!") do set "UI_LANG=%%L"
@@ -172,6 +174,7 @@ if "!RC!"=="10" (
 goto :menu
 
 :menu
+call :check_update_once
 cls
 set "PEAK_ALERT=0"
 if exist "!ALERT_FILE!" (
@@ -201,6 +204,10 @@ goto :menu_en_end
 echo   !C_BLD![6]!C_RST! Peak Sound Alert !C_BLD!!C_GRN![Beta: ON]!C_RST!    !C_DIM!(chime on peak start/end)!C_RST!
 :menu_en_end
 echo   !C_DIM![0] Exit!C_RST!
+if "!UPDATE_VER!"=="" goto :menu_en_noupd
+echo.
+echo   !C_BLD!!C_YLW![U] Update available: v!UPDATE_VER!!C_RST!  !C_DIM!(open download page)!C_RST!
+:menu_en_noupd
 echo.
 echo   !C_YLW!Tip: Use Ethernet if possible and turn OFF VPN / WARP.!C_RST!
 echo !C_DIM!========================================================================!C_RST!
@@ -230,6 +237,10 @@ goto :menu_fr_end
 echo   !C_BLD![6]!C_RST! Alerte Sonore Pic !C_BLD!!C_GRN![Beta: ON]!C_RST!   !C_DIM!(son debut/fin de pic)!C_RST!
 :menu_fr_end
 echo   !C_DIM![0] Quitter!C_RST!
+if "!UPDATE_VER!"=="" goto :menu_fr_noupd
+echo.
+echo   !C_BLD!!C_YLW![U] Mise a jour disponible : v!UPDATE_VER!!C_RST!  !C_DIM!(ouvrir telechargement)!C_RST!
+:menu_fr_noupd
 echo.
 echo   !C_YLW!Conseil : Utilisez un cable Ethernet et desactivez VPN / WARP.!C_RST!
 echo !C_DIM!========================================================================!C_RST!
@@ -244,8 +255,29 @@ if "!CHOICE!"=="3" goto :run_export
 if "!CHOICE!"=="4" goto :run_setup
 if "!CHOICE!"=="5" goto :select_lang
 if "!CHOICE!"=="6" goto :peak_alert_menu
+if /i "!CHOICE!"=="u" goto :open_update
 if "!CHOICE!"=="0" exit /b 0
 goto :menu
+
+:open_update
+start "" "https://github.com/touhamii/FTTH-DZ-Peak-Monitor/releases/latest"
+goto :menu
+
+:check_update_once
+if "!UPDATE_CHECKED!"=="1" goto :eof
+set "UPDATE_CHECKED=1"
+set "UPDATE_VER="
+if not exist "%~dp0app\update_check.py" goto :eof
+if "!PY_MODE!"=="EMBED" goto :chk_upd_embed
+if "!PY_MODE!"=="PY" goto :chk_upd_py
+for /f "usebackq tokens=1 delims= " %%V in (`python "%~dp0app\update_check.py" --check 2^>nul`) do set "UPDATE_VER=%%V"
+goto :eof
+:chk_upd_embed
+for /f "usebackq tokens=1 delims= " %%V in (`""%~dp0app\runtime\python.exe" "%~dp0app\update_check.py" --check 2^>nul"`) do set "UPDATE_VER=%%V"
+goto :eof
+:chk_upd_py
+for /f "usebackq tokens=1 delims= " %%V in (`py -3 "%~dp0app\update_check.py" --check 2^>nul`) do set "UPDATE_VER=%%V"
+goto :eof
 
 :peak_alert_menu
 cls

@@ -62,8 +62,8 @@ jobs:
           if ($partJson.wilaya -ne '06-Bejaia' -or $partJson.speed_tier -ne '600M' -or $partJson.ftth_plan -ne 'Idoom Fibre Gamers' -or $partJson.connection_type -ne 'Ethernet') {
             throw "Unexpected participant.json: $($partJson | ConvertTo-Json -Compress)"
           }
-          if (-not (Test-Path (Join-Path $dir.FullName 'app\peak_alert.py'))) {
-            throw "app/peak_alert.py missing from portable ZIP!"
+          if (-not (Test-Path (Join-Path $dir.FullName 'app\peak_alert.py')) -or -not (Test-Path (Join-Path $dir.FullName 'app\update_check.py'))) {
+            throw "app/peak_alert.py or app/update_check.py missing from portable ZIP!"
           }
 
           # 0b. Verify default English menu ([1] / ENTER) and French switch ([5] -> [2])

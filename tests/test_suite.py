@@ -578,5 +578,38 @@ class TestTimestampsPrivacyAndReliability(unittest.TestCase):
         self.assertEqual(evs3, [])
 
 
+    def test_readonly_update_checker_semver_cache_and_offline_safety(self) -> None:
+        """Read-only update checker compares semver, caches for 6h, parses redirect tags, and fails silently offline."""
+        from unittest.mock import patch
+        import update_check as uc
+
+        self.assertTrue(uc.is_newer_version("1.1.0", "1.0.1"))
+        self.assertTrue(uc.is_newer_version("v1.0.2", "1.0.1"))
+        self.assertFalse(uc.is_newer_version("1.0.1", "1.0.1"))
+        self.assertFalse(uc.is_newer_version("1.0.0", "1.0.1"))
+        self.assertEqual(
+            uc.extract_version_from_url("https://github.com/touhamii/FTTH-DZ-Peak-Monitor/releases/tag/v1.2.0"),
+            "1.2.0",
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            app_d = Path(td)
+            # 1. Newer version detected and cached
+            with patch.object(uc, "fetch_latest_version", return_value="1.2.0") as m_fetch:
+                self.assertEqual(uc.check_for_update(app_d, local_version="1.0.1"), "1.2.0")
+                self.assertEqual(m_fetch.call_count, 1)
+                # Second call hits 6h cache (no network call)
+                self.assertEqual(uc.check_for_update(app_d, local_version="1.0.1"), "1.2.0")
+                self.assertEqual(m_fetch.call_count, 1)
+                # Already up-to-date against cached 1.2.0 -> None
+                self.assertIsNone(uc.check_for_update(app_d, local_version="1.2.0"))
+
+            # 2. Offline / network error returns None cleanly without crashing
+            app_d2 = Path(td) / "offline"
+            app_d2.mkdir()
+            with patch.object(uc, "fetch_latest_version", return_value=None):
+                self.assertIsNone(uc.check_for_update(app_d2, local_version="1.0.1"))
+
+
 if __name__ == "__main__":
     unittest.main()

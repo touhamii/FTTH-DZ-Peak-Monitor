@@ -35,6 +35,7 @@ APP_FILES = [
     ("app/config.json", "app/config.json"),
     ("app/icmp_win32.py", "app/icmp_win32.py"),
     ("app/peak_alert.py", "app/peak_alert.py"),
+    ("app/update_check.py", "app/update_check.py"),
     ("app/ping_monitor.py", "app/ping_monitor.py"),
     ("app/analyze_logs.py", "app/analyze_logs.py"),
     ("README.md", "app/README.md"),

@@ -1,5 +1,5 @@
 {
-  "version": "1.0.0",
+  "version": "1.0.1",
   "interval_seconds": 1.0,
   "timeout_ms": 1000,
   "payload_bytes": 32,
