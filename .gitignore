@@ -1,0 +1,27 @@
+# Personal runtime data & logs (never commit)
+logs/
+reports/
+exports/
+participant.json
+app/.ui_lang
+app/.peak_alert
+app/.last_state.json
+
+# Portable release build artifacts & downloads
+runtime/
+app/runtime/
+dist/
+.cache/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# OS / Editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,112 @@
+name: Build Portable Windows Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-win64-portable:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.13'
+
+      - name: Run Automated Test Suite
+        run: python -m unittest discover -s tests -v
+
+      - name: Build Deterministic Portable ZIP & SHA256SUMS
+        run: python build_release.py
+
+      - name: End-to-End Bundled Runtime Smoke Test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Expand-Archive -Path dist\FTTH-DZ-Peak-Monitor-*.zip -DestinationPath dist\smoke
+          $dir = Get-ChildItem dist\smoke -Directory | Select-Object -First 1
+          $rootItems = (Get-ChildItem $dir.FullName | Select-Object -ExpandProperty Name | Sort-Object) -join ','
+          if ($rootItems -ne 'app,start_monitor.bat') { throw "Unexpected ZIP root: $rootItems" }
+
+          $bat = Join-Path $dir.FullName 'start_monitor.bat'
+          $py = Join-Path $dir.FullName 'app\runtime\python.exe'
+          $mon = Join-Path $dir.FullName 'app\ping_monitor.py'
+          $ana = Join-Path $dir.FullName 'app\analyze_logs.py'
+
+          # 0. Verify start_monitor.bat encoding (strict 7-bit ASCII, no raw ESC, CRLF) and real cmd.exe execution
+          $batBytes = [System.IO.File]::ReadAllBytes($bat)
+          $lfCount = ($batBytes | Where-Object { $_ -eq 10 }).Count
+          $crCount = ($batBytes | Where-Object { $_ -eq 13 }).Count
+          $nonAscii = ($batBytes | Where-Object { $_ -ge 128 }).Count
+          $rawEsc = ($batBytes | Where-Object { $_ -eq 27 }).Count
+          if ($lfCount -eq 0 -or $lfCount -ne $crCount -or $nonAscii -ne 0 -or $rawEsc -ne 0) {
+            throw "start_monitor.bat encoding violation: LF=$lfCount CR=$crCount nonASCII=$nonAscii rawESC=$rawEsc"
+          }
+
+          # 0a. Verify first-run setup Back-to-Language (rc=11) and full 5-step profile setup (Wilaya/Speed/Offer/Link/Alert)
+          & $py -c "import subprocess, sys; r=subprocess.run([sys.executable, r'$mon', '--setup-only', '--first-run', '--lang', 'en'], input='b\n', text=True, capture_output=True, timeout=10); assert r.returncode == 11, f'Expected rc=11, got {r.returncode}: {r.stdout}'"
+          if ($LASTEXITCODE -ne 0) { throw "First-run setup Back check failed" }
+          & $py -c "import subprocess, sys; r=subprocess.run([sys.executable, r'$mon', '--setup-only', '--first-run', '--lang', 'en'], input='06\n7\n2\n1\n1\n', text=True, capture_output=True, timeout=10); assert r.returncode == 0, f'Expected rc=0, got {r.returncode}: {r.stdout}'"
+          if ($LASTEXITCODE -ne 0) { throw "First-run 5-step setup failed" }
+          $partJson = Get-Content (Join-Path $dir.FullName 'participant.json') -Raw | ConvertFrom-Json
+          if ($partJson.wilaya -ne '06-Bejaia' -or $partJson.speed_tier -ne '600M' -or $partJson.ftth_plan -ne 'Idoom Fibre Gamers' -or $partJson.connection_type -ne 'Ethernet') {
+            throw "Unexpected participant.json: $($partJson | ConvertTo-Json -Compress)"
+          }
+          if (-not (Test-Path (Join-Path $dir.FullName 'app\peak_alert.py'))) {
+            throw "app/peak_alert.py missing from portable ZIP!"
+          }
+
+          # 0b. Verify default English menu ([1] / ENTER) and French switch ([5] -> [2])
+          $inEn = Join-Path $dir.FullName 'smoke_in_en.txt'
+          [System.IO.File]::WriteAllText($inEn, "1`r`n0`r`n", [System.Text.Encoding]::ASCII)
+          $outEn = (cmd.exe /c "`"$bat`" < `"$inEn`"" 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0) { throw "start_monitor.bat EN menu failed (rc=$LASTEXITCODE): $outEn" }
+          if ($outEn -match 'not recognized|drive specified') { throw "cmd.exe parse error in EN menu: $outEn" }
+          if ($outEn -notmatch 'Start Peak-Hour Monitor') { throw "English menu text missing: $outEn" }
+          Remove-Item $inEn -Force
+
+          $inFr = Join-Path $dir.FullName 'smoke_in_fr.txt'
+          [System.IO.File]::WriteAllText($inFr, "5`r`n2`r`n0`r`n", [System.Text.Encoding]::ASCII)
+          $outFr = (cmd.exe /c "`"$bat`" < `"$inFr`"" 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0) { throw "start_monitor.bat FR switch failed (rc=$LASTEXITCODE): $outFr" }
+          if ($outFr -match 'not recognized|drive specified') { throw "cmd.exe parse error in FR menu: $outFr" }
+          if ($outFr -notmatch 'Demarrer la surveillance') { throw "French menu text missing: $outFr" }
+          Remove-Item $inFr -Force
+
+          # 1. Run real 4-second loopback probe via start_monitor.bat -> bundled PSF runtime
+          $loopCfg = Join-Path $dir.FullName 'smoke_cfg.json'
+          '{"interval_seconds":1.0,"timeout_ms":500,"payload_bytes":32,"stagger_enabled":false,"cf_trace_interval_seconds":600,"logs_dir":"logs","reports_dir":"reports","exports_dir":"exports","targets":[{"id":"home_ont","label":"Loopback","label_ar":"Loopback","host":"127.0.0.1","ip":"127.0.0.1","layer":"control","is_router_hop":false,"color":"#34d399","enabled":true}]}' | Set-Content -Encoding UTF8 $loopCfg
+          cmd.exe /c "`"$bat`" --config `"$loopCfg`" --duration 4 --quiet --allow-multiple --skip-trace"
+          if ($LASTEXITCODE -ne 0) { throw "Loopback monitor smoke test via start_monitor.bat failed" }
+
+          # 2. Run analyzer + non-HTML share export via bundled runtime (test French CLI flag too)
+          & $py $ana --config $loopCfg --export-share --yes --lang fr
+          if ($LASTEXITCODE -ne 0) { throw "Analyzer/export smoke test failed" }
+          $zips = Get-ChildItem (Join-Path $dir.FullName 'exports') -Filter 'ftth_share_*.zip'
+          if ($zips.Count -lt 1) { throw "Export ZIP missing" }
+
+      - name: Publish GitHub Release (Native gh CLI)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $zip = (Get-ChildItem dist\FTTH-DZ-Peak-Monitor-*-win64-portable.zip | Select-Object -First 1).FullName
+          $sums = (Resolve-Path dist\SHA256SUMS.txt).Path
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $zip $sums --clobber
+          } else {
+            gh release create $tag $zip $sums --title "FTTH-DZ Peak Monitor $tag" --generate-notes
+          }

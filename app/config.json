@@ -1,0 +1,147 @@
+{
+  "version": "1.0.0",
+  "interval_seconds": 1.0,
+  "timeout_ms": 1000,
+  "payload_bytes": 32,
+  "stagger_enabled": true,
+  "cf_trace_interval_seconds": 300,
+  "route_snapshot_interval_seconds": 1800,
+  "privacy_mask_public_ip": true,
+  "logs_dir": "logs",
+  "reports_dir": "reports",
+  "exports_dir": "exports",
+  "targets": [
+    {
+      "id": "home_ont",
+      "label": "Home Gateway / LAN (Auto Control)",
+      "label_ar": "بوابة الشبكة المنزلية — مرجع تلقائي",
+      "host": "auto",
+      "ip": "auto",
+      "layer": "control",
+      "is_router_hop": false,
+      "color": "#34d399",
+      "enabled": true
+    },
+    {
+      "id": "cf_domestic",
+      "label": "Cloudflare 1.1.1.1 (Anycast CDN)",
+      "label_ar": "كلودفلير المحلي",
+      "host": "1.1.1.1",
+      "ip": "1.1.1.1",
+      "layer": "domestic_cdn",
+      "is_router_hop": false,
+      "color": "#38bdf8",
+      "enabled": true
+    },
+    {
+      "id": "at_domestic",
+      "label": "Algérie Télécom Host (www.at.dz)",
+      "label_ar": "خادم محلي داخل اتصالات الجزائر",
+      "host": "www.at.dz",
+      "ip": "197.112.104.251",
+      "layer": "domestic_host",
+      "is_router_hop": false,
+      "color": "#a78bfa",
+      "enabled": true
+    },
+    {
+      "id": "eu_madrid",
+      "label": "Madrid Spain (Vultr Final Host)",
+      "label_ar": "مدريد إسبانيا — خادم نهائي",
+      "host": "mad-es-ping.vultr.com",
+      "ip": "208.76.222.30",
+      "layer": "eu_final",
+      "is_router_hop": false,
+      "color": "#ec4899",
+      "enabled": true
+    },
+    {
+      "id": "eu_ovh_france",
+      "label": "OVH France (proof.ovh.net Final Host)",
+      "label_ar": "أو في إتش فرنسا — خادم نهائي",
+      "host": "proof.ovh.net",
+      "ip": "141.95.207.211",
+      "layer": "eu_final",
+      "is_router_hop": false,
+      "color": "#c084fc",
+      "enabled": true
+    },
+    {
+      "id": "eu_frankfurt",
+      "label": "Frankfurt Germany (Vultr Final Host)",
+      "label_ar": "فرانكفورت ألمانيا — خادم نهائي",
+      "host": "fra-de-ping.vultr.com",
+      "ip": "108.61.210.117",
+      "layer": "eu_final",
+      "is_router_hop": false,
+      "color": "#f59e0b",
+      "enabled": true
+    },
+    {
+      "id": "eu_amsterdam",
+      "label": "Amsterdam Netherlands (Vultr Final Host)",
+      "label_ar": "أمستردام هولندا — خادم نهائي",
+      "host": "ams-nl-ping.vultr.com",
+      "ip": "108.61.198.102",
+      "layer": "eu_final",
+      "is_router_hop": false,
+      "color": "#fb7185",
+      "enabled": true
+    },
+    {
+      "id": "eu_hetzner_de",
+      "label": "Hetzner Germany (fsn1-speed.hetzner.com Final Host)",
+      "label_ar": "هيتزنر ألمانيا — خادم نهائي",
+      "host": "fsn1-speed.hetzner.com",
+      "ip": "78.46.170.2",
+      "layer": "eu_final",
+      "is_router_hop": false,
+      "color": "#14b8a6",
+      "enabled": true
+    },
+    {
+      "id": "eu_orange_riot",
+      "label": "Orange AS5511 (Reference Hop)",
+      "label_ar": "أورانج — قفزة عبور مرجعية",
+      "host": "193.251.132.201",
+      "ip": "193.251.132.201",
+      "layer": "eu_transit_hop",
+      "is_router_hop": true,
+      "color": "#f97316",
+      "enabled": true
+    },
+    {
+      "id": "eu_seabone",
+      "label": "Seabone AS6762 (Reference Hop)",
+      "label_ar": "سيبون — قفزة عبور مرجعية",
+      "host": "195.22.198.20",
+      "ip": "195.22.198.20",
+      "layer": "eu_transit_hop",
+      "is_router_hop": true,
+      "color": "#22d3ee",
+      "enabled": true
+    },
+    {
+      "id": "eu_paris",
+      "label": "Paris France (Vultr Final Host)",
+      "label_ar": "باريس فرنسا — خادم نهائي",
+      "host": "par-fr-ping.vultr.com",
+      "ip": "108.61.209.127",
+      "layer": "eu_final",
+      "is_router_hop": false,
+      "color": "#4ade80",
+      "enabled": false
+    },
+    {
+      "id": "eu_google_dns",
+      "label": "Google DNS (8.8.8.8)",
+      "label_ar": "غوغل أوروبا",
+      "host": "8.8.8.8",
+      "ip": "8.8.8.8",
+      "layer": "eu_final",
+      "is_router_hop": false,
+      "color": "#60a5fa",
+      "enabled": false
+    }
+  ]
+}
