@@ -518,10 +518,16 @@ class TestTimestampsPrivacyAndReliability(unittest.TestCase):
         import peak_alert as pa
 
         t0 = 1797400000.0
-        south_bases = {"eu_madrid": 55.0, "eu_frankfurt": 68.0, "eu_amsterdam": 72.0, "eu_hetzner_de": 76.0}
+        south_bases = {
+            "eu_madrid": 55.0,
+            "eu_ovh_france": 64.0,
+            "eu_frankfurt": 68.0,
+            "eu_amsterdam": 72.0,
+            "eu_hetzner_de": 76.0,
+        }
 
         # 1. High-baseline southern wilaya full OFF_PEAK -> PEAK -> OFF_PEAK cycle
-        det = pa.AdaptivePeakDetector()
+        det = pa.AdaptivePeakDetector(window_s=30, confirm_enter_s=15, confirm_exit_s=25)
         evs = []
         for sec in range(240):
             t = t0 + sec
@@ -539,27 +545,48 @@ class TestTimestampsPrivacyAndReliability(unittest.TestCase):
                 evs.append(ev)
         self.assertEqual(evs, ["PEAK_START", "PEAK_END"])
 
-        # 2. Cold-start mid-peak (zero history) -> silent PEAK -> clean PEAK_END
-        det2 = pa.AdaptivePeakDetector()
+        # 2. Cold-start mid-peak (zero history) -> silent PEAK -> clean PEAK_END (even if 1 outlier stays broken!)
+        det2 = pa.AdaptivePeakDetector(window_s=30, confirm_enter_s=15, confirm_exit_s=25)
         evs2 = []
         for sec in range(180):
             t = t0 + sec
             det2.ingest(t, "home_ont", "OK", 0.8)
             for tid, base in south_bases.items():
-                if sec < 80:
-                    if (sec + len(tid)) % 15 == 0:
+                if tid == "eu_hetzner_de":
+                    # Permanently broken single host (15% loss, +40ms) must NOT trap PEAK_END!
+                    lost = (sec % 7 == 0)
+                    det2.ingest(t, tid, "TIMEOUT" if lost else "OK", None if lost else base + 40.0)
+                elif sec < 90:
+                    if (sec + len(tid)) % 8 == 0:
                         det2.ingest(t, tid, "TIMEOUT", None)
                     else:
                         det2.ingest(t, tid, "OK", base + 35.0 + (sec % 6) * 5.0)
                 else:
                     det2.ingest(t, tid, "OK", base + 0.5)
-            ev = det2.evaluate(t, silent_init=False)
-            if ev:
+            ev = det2.evaluate(t, silent_init=(sec < 35))
+            if sec >= 35 and ev:
                 evs2.append(ev)
         self.assertEqual(evs2, ["PEAK_END"])
 
-        # 3. Local LAN glitch (home_ont 20% loss) -> zero false alerts
-        det3 = pa.AdaptivePeakDetector()
+        # 3. Single broken outlier (15% loss) + 1 degraded host (2/5 = 40% minority) must NOT trigger PEAK_START!
+        det_min = pa.AdaptivePeakDetector(window_s=30, confirm_enter_s=15, confirm_exit_s=25)
+        evs_min = []
+        for sec in range(150):
+            t = t0 + sec
+            det_min.ingest(t, "home_ont", "OK", 0.7)
+            for tid, base in south_bases.items():
+                if tid in ("eu_hetzner_de", "eu_madrid") and sec >= 40:
+                    lost = (sec % 10 == 0)
+                    det_min.ingest(t, tid, "TIMEOUT" if lost else "OK", None if lost else base + 60.0)
+                else:
+                    det_min.ingest(t, tid, "OK", base)
+            ev = det_min.evaluate(t, silent_init=False)
+            if ev:
+                evs_min.append(ev)
+        self.assertEqual(evs_min, [])
+
+        # 4. Local LAN glitch (home_ont 20% loss) -> zero false alerts
+        det3 = pa.AdaptivePeakDetector(window_s=30, confirm_enter_s=15, confirm_exit_s=25)
         evs3 = []
         for sec in range(150):
             t = t0 + sec
@@ -576,6 +603,84 @@ class TestTimestampsPrivacyAndReliability(unittest.TestCase):
             if ev:
                 evs3.append(ev)
         self.assertEqual(evs3, [])
+
+    def test_peak_alert_full_learning_window_partial_vs_real_peak_and_valve_carrier(self) -> None:
+        """INIT holds for full 60s even with silent_init=True; 3/5 partial stays silent PARTIAL; >=4/5 triggers PEAK."""
+        import peak_alert as pa
+
+        # 0. Official Valve AS32590 carrier recognition
+        self.assertEqual(
+            icmp_win32.classify_transit_ip("155.133.246.34", "155-133-246-34.valve.net"),
+            "Valve (AS32590)",
+        )
+        self.assertEqual(icmp_win32.classify_transit_ip("162.254.196.66"), "Valve (AS32590)")
+
+        t0 = 1797450000.0
+        bases = {
+            "eu_madrid": 32.0,
+            "eu_ovh_france": 50.0,
+            "eu_frankfurt": 47.0,
+            "eu_amsterdam": 58.0,
+            "eu_hetzner_de": 70.0,
+        }
+        det = pa.AdaptivePeakDetector(
+            eu_targets=bases.keys(),
+            window_s=60,
+            confirm_enter_s=90,
+            confirm_exit_s=90,
+        )
+
+        # 1. Full 60s LEARNING window (silent_init=True must NOT force early exit at 30s or 55s!)
+        for sec in range(62):
+            t = t0 + sec
+            det.ingest(t, "home_ont", "OK", 0.7)
+            for tid, base in bases.items():
+                det.ingest(t, tid, "OK", base + (sec % 2) * 0.5)
+            ev = det.evaluate(t, silent_init=(sec < 62))
+            self.assertIsNone(ev)
+            snap = det.status_snapshot()
+            if sec in (30, 50, 55):
+                self.assertEqual(snap["state"], "INIT", f"Exited INIT early at sec={sec}")
+                self.assertGreater(snap["learning_remaining_s"], 0)
+        self.assertEqual(det.status_snapshot()["state"], "OFF_PEAK")
+        self.assertEqual(det.status_snapshot()["learning_remaining_s"], 0)
+
+        # 2. Partial congestion (3/5: chronic Hetzner + Frankfurt + Madrid wave; OVH & Amsterdam clean) -> silent PARTIAL
+        partial_evs = []
+        for sec in range(62, 240):
+            t = t0 + sec
+            det.ingest(t, "home_ont", "OK", 0.7)
+            for tid, base in bases.items():
+                if tid in ("eu_hetzner_de", "eu_frankfurt", "eu_madrid"):
+                    lost = (sec % 10 == 0)
+                    det.ingest(t, tid, "TIMEOUT" if lost else "OK", None if lost else base + 45.0)
+                else:
+                    det.ingest(t, tid, "OK", base)
+            ev = det.evaluate(t, silent_init=False)
+            if ev:
+                partial_evs.append(ev)
+        self.assertEqual(partial_evs, [], "3/5 partial congestion must NOT trigger PEAK_START")
+        self.assertEqual(det.status_snapshot()["state"], "PARTIAL")
+
+        # 3. Broad EU-wide real PEAK (4/5 degraded for >=90s) -> PEAK_START, then recover 4/5 (Hetzner stays broken) -> PEAK_END
+        full_evs = []
+        for sec in range(240, 620):
+            t = t0 + sec
+            det.ingest(t, "home_ont", "OK", 0.7)
+            for tid, base in bases.items():
+                if tid == "eu_hetzner_de":
+                    lost = (sec % 8 == 0)
+                    det.ingest(t, tid, "TIMEOUT" if lost else "OK", None if lost else base + 35.0)
+                elif sec < 400 and tid in ("eu_frankfurt", "eu_madrid", "eu_ovh_france"):
+                    lost = (sec % 12 == 0)
+                    det.ingest(t, tid, "TIMEOUT" if lost else "OK", None if lost else base + 50.0)
+                else:
+                    det.ingest(t, tid, "OK", base)
+            ev = det.evaluate(t, silent_init=False)
+            if ev:
+                full_evs.append(ev)
+        self.assertEqual(full_evs, ["PEAK_START", "PEAK_END"])
+        self.assertEqual(det.status_snapshot()["state"], "OFF_PEAK")
 
 
     def test_readonly_update_checker_semver_cache_and_offline_safety(self) -> None:

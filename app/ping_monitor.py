@@ -59,7 +59,7 @@ try:
 except Exception:
     _peak_alert_mod = None
 
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.1.0"
 
 
 def _peak_alert_pref_path(root_dir: Path) -> Path:
@@ -1337,10 +1337,14 @@ def render_dashboard(
             a_st = str(a_snap.get("state", "INIT"))
             if a_st == "PEAK":
                 a_col = f"{BOLD}{RED}ON (PEAK){RST}"
+            elif a_st == "PARTIAL":
+                a_col = f"{BOLD}{YELLOW}ON (PARTIAL){RST}"
             elif a_st == "OFF_PEAK":
                 a_col = f"{BOLD}{GREEN}ON (OFF_PEAK){RST}"
             else:
-                a_col = f"{YELLOW}ON (LEARNING){RST}"
+                rem_s = int(a_snap.get("learning_remaining_s", 0) or 0)
+                rem_tag = f" {rem_s}s" if rem_s > 0 else ""
+                a_col = f"{YELLOW}ON (LEARNING{rem_tag}){RST}"
         alert_suffix = f"  |  {tr['lbl_alert']}: {a_col}"
     lines.append(f"{tr['lbl_log']}: {DIM}logs\\{csv_name}{RST}  |  {tr['lbl_write']}: {write_txt}{alert_suffix}")
     lines.append("-" * 98)
@@ -1669,7 +1673,7 @@ def main() -> int:
                     break
                 if alert_detector is not None and _peak_alert_mod is not None:
                     try:
-                        in_grace = (time.monotonic() - start_mono) < 30.0
+                        in_grace = (time.monotonic() - start_mono) < 62.0
                         ev = alert_detector.evaluate(time.time(), silent_init=in_grace)
                         if alert_enabled and not in_grace and ev == "PEAK_START":
                             _peak_alert_mod.play_bt_chime("peak_start", async_play=True)

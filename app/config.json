@@ -1,5 +1,5 @@
 {
-  "version": "1.0.1",
+  "version": "1.1.0",
   "interval_seconds": 1.0,
   "timeout_ms": 1000,
   "payload_bytes": 32,
@@ -97,6 +97,39 @@
       "layer": "eu_final",
       "is_router_hop": false,
       "color": "#14b8a6",
+      "enabled": true
+    },
+    {
+      "id": "cs2_madrid",
+      "label": "CS2 Madrid (Valve SDR Official)",
+      "label_ar": "مدريد — خادم فالف الرسمي",
+      "host": "155.133.246.34",
+      "ip": "155.133.246.34",
+      "layer": "eu_final",
+      "is_router_hop": false,
+      "color": "#f43f5e",
+      "enabled": true
+    },
+    {
+      "id": "cs2_frankfurt",
+      "label": "CS2 Frankfurt (Valve SDR Official)",
+      "label_ar": "فرانكفورت — خادم فالف الرسمي",
+      "host": "155.133.226.68",
+      "ip": "155.133.226.68",
+      "layer": "eu_final",
+      "is_router_hop": false,
+      "color": "#eab308",
+      "enabled": true
+    },
+    {
+      "id": "cs2_london",
+      "label": "CS2 London (Valve SDR via Orange)",
+      "label_ar": "لندن — خادم فالف الرسمي عبر أورانج",
+      "host": "162.254.196.66",
+      "ip": "162.254.196.66",
+      "layer": "eu_final",
+      "is_router_hop": false,
+      "color": "#06b6d4",
       "enabled": true
     },
     {

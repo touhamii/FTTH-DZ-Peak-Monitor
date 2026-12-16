@@ -40,6 +40,9 @@ DEFAULT_EU_TARGETS: Tuple[str, ...] = (
     "eu_frankfurt",
     "eu_amsterdam",
     "eu_hetzner_de",
+    "cs2_madrid",
+    "cs2_frankfurt",
+    "cs2_london",
 )
 
 # ---------- Bluetooth-Safe Pure-RAM WinMM Audio Synthesizer ----------
@@ -185,9 +188,9 @@ class AdaptivePeakDetector:
     def __init__(
         self,
         eu_targets: Optional[Iterable[str]] = None,
-        window_s: int = 30,
-        confirm_enter_s: int = 15,
-        confirm_exit_s: int = 25,
+        window_s: int = 60,
+        confirm_enter_s: int = 90,
+        confirm_exit_s: int = 90,
         deg_delta_ms: float = 12.0,
         severe_delta_ms: float = 24.0,
         clean_delta_ms: float = 7.0,
@@ -207,11 +210,17 @@ class AdaptivePeakDetector:
         self._lock = threading.Lock()
         self.samples: Dict[str, Deque[Tuple[float, str, Optional[float]]]] = collections.defaultdict(collections.deque)
         self.baselines: Dict[str, float] = {}
-        self.state: str = "INIT"  # INIT -> OFF_PEAK <-> PEAK
+        self.state: str = "INIT"  # INIT -> OFF_PEAK <-> PARTIAL (silent) <-> PEAK
+        self.first_ingest_epoch: Optional[float] = None
         self.enter_streak_start: Optional[float] = None
         self.exit_streak_start: Optional[float] = None
+        self.partial_streak_start: Optional[float] = None
         self.last_eval_epoch: float = 0.0
-        self.last_snapshot: Dict[str, Any] = {"state": "INIT", "calibrated": 0}
+        self.last_snapshot: Dict[str, Any] = {
+            "state": "INIT",
+            "calibrated": 0,
+            "learning_remaining_s": self.window_s,
+        }
 
     def seed_from_logs(self, logs_dir: Path, max_files: int = 2, max_bytes_per_file: int = 4 * 1024 * 1024) -> int:
         """Seed per-target clean off-peak baselines (P10 of clean minutes) from recent CSV logs."""
@@ -296,6 +305,8 @@ class AdaptivePeakDetector:
         if status not in ("OK", "TIMEOUT"):
             return
         with self._lock:
+            if tid in self.eu_targets and self.first_ingest_epoch is None:
+                self.first_ingest_epoch = epoch_s
             dq = self.samples[tid]
             dq.append((epoch_s, status, rtt_ms))
             cutoff = epoch_s - self.window_s
@@ -326,17 +337,24 @@ class AdaptivePeakDetector:
 
             # 2. Evaluate active EU final hosts
             min_probes = max(12, self.window_s // 2)
+            init_min_probes = max(12, int(round(self.window_s * 0.9)))
             active_eu = 0
+            ready_init_eu = 0
+            seen_eu = 0
             degraded_eu = 0
             clean_eu = 0
             severe_rtt_eu = 0
-            jitter_deg_eu = 0
             total_eu_probes = 0
             total_eu_to = 0
+            per_target_counts: List[Tuple[float, int, int]] = []  # (loss_pct, n_to, n)
             per_target_summary: Dict[str, Tuple[Optional[float], float, str]] = {}
 
             for tid in sorted(self.eu_targets):
                 dq = self.samples.get(tid)
+                if dq:
+                    seen_eu += 1
+                    if len(dq) >= init_min_probes:
+                        ready_init_eu += 1
                 if not dq or len(dq) < min_probes:
                     continue
                 active_eu += 1
@@ -344,10 +362,11 @@ class AdaptivePeakDetector:
                 n_to = sum(1 for _, st, _ in dq if st == "TIMEOUT")
                 rtts = sorted(r for _, st, r in dq if st == "OK" and r is not None)
                 med = _percentile(rtts, 50.0) if rtts else None
-                spread = (_percentile(rtts, 90.0) - _percentile(rtts, 10.0)) if len(rtts) >= 8 else None
+                spread = (_percentile(rtts, 90.0) - _percentile(rtts, 10.0)) if len(rtts) >= 12 else None
                 loss_pct = 100.0 * n_to / n
                 total_eu_probes += n
                 total_eu_to += n_to
+                per_target_counts.append((loss_pct, n_to, n))
 
                 # Live adaptive baseline learning (only from genuinely clean, low-jitter windows)
                 if (
@@ -360,17 +379,15 @@ class AdaptivePeakDetector:
                         self.baselines[tid] = round(med, 1)
 
                 base_ms = self.baselines.get(tid)
-                is_loss_deg = (n_to >= 2 and loss_pct >= 3.5)
-                is_jitter_deg = (spread is not None and spread >= self.jitter_deg_ms)
+                min_to_deg = 3 if self.window_s >= 45 else 2
+                is_loss_deg = (n_to >= min_to_deg and loss_pct >= 3.5)
                 is_rtt_deg = (base_ms is not None and med is not None and med >= (base_ms + self.deg_delta_ms))
                 is_severe = (base_ms is not None and med is not None and med >= (base_ms + self.severe_delta_ms))
 
                 if is_severe:
                     severe_rtt_eu += 1
-                if is_jitter_deg:
-                    jitter_deg_eu += 1
 
-                is_deg = is_loss_deg or is_rtt_deg or is_jitter_deg
+                is_deg = is_loss_deg or is_rtt_deg
                 is_cln = (
                     loss_pct <= 1.0
                     and med is not None
@@ -389,22 +406,55 @@ class AdaptivePeakDetector:
                 per_target_summary[tid] = (med, loss_pct, tag)
 
             combined_eu_loss = (100.0 * total_eu_to / total_eu_probes) if total_eu_probes > 0 else 0.0
-            need_deg = 2 if active_eu >= 2 else 1
-            need_clean = max(1, active_eu - 1) if active_eu >= 3 else active_eu
+            # When 5+ EU hosts are active, trim the single worst outlier so one chronically
+            # congested transit (e.g., Hetzner) cannot trigger or trap PEAK state alone.
+            if active_eu >= 5 and per_target_counts:
+                worst_to, worst_n = max(per_target_counts, key=lambda x: x[0])[1:]
+                trim_n = total_eu_probes - worst_n
+                trim_to = total_eu_to - worst_to
+                trimmed_eu_loss = (100.0 * trim_to / trim_n) if trim_n > 0 else combined_eu_loss
+            else:
+                trimmed_eu_loss = combined_eu_loss
+
+            # Broad EU consensus required for real PEAK (>=75% when 4+ EU hosts active:
+            # 3/4, 4/5, 5/6, 6/7, 6/8; full agreement when 1-3 hosts active).
+            if active_eu >= 4:
+                need_deg = int(math.ceil(active_eu * 0.75))
+            else:
+                need_deg = active_eu
+
+            if active_eu >= 5:
+                need_clean = int(math.ceil(active_eu * 0.70))
+                max_allowed_deg_for_clean = 1
+            elif active_eu >= 3:
+                need_clean = active_eu - 1
+                max_allowed_deg_for_clean = 0
+            else:
+                need_clean = active_eu
+                max_allowed_deg_for_clean = 0
 
             peak_cond = (
                 lan_clean
                 and active_eu >= 1
                 and (degraded_eu >= need_deg)
-                and (combined_eu_loss >= 1.5 or severe_rtt_eu >= 2 or jitter_deg_eu >= 2)
+                and (trimmed_eu_loss >= 3.0 or severe_rtt_eu >= need_deg)
+            )
+            partial_cond = (
+                lan_clean
+                and active_eu >= 2
+                and (not peak_cond)
+                and (degraded_eu >= 2)
             )
             clean_cond = (
                 lan_clean
                 and active_eu >= 1
                 and (clean_eu >= need_clean)
-                and (combined_eu_loss <= 1.0)
-                and (degraded_eu == 0)
+                and (trimmed_eu_loss <= 0.8)
+                and (degraded_eu <= max_allowed_deg_for_clean)
             )
+
+            init_elapsed = (now_s - self.first_ingest_epoch) if self.first_ingest_epoch is not None else 0.0
+            learning_remaining_s = max(0, int(math.ceil(self.window_s - init_elapsed))) if self.state == "INIT" else 0
 
             self.last_snapshot = {
                 "state": self.state,
@@ -413,10 +463,13 @@ class AdaptivePeakDetector:
                 "active_eu": active_eu,
                 "degraded_eu": degraded_eu,
                 "clean_eu": clean_eu,
+                "need_deg": need_deg,
                 "combined_eu_loss": combined_eu_loss,
+                "trimmed_eu_loss": trimmed_eu_loss,
                 "calibrated": len(self.baselines),
                 "baselines": dict(self.baselines),
                 "targets": per_target_summary,
+                "learning_remaining_s": learning_remaining_s,
                 "enter_age": (now_s - self.enter_streak_start) if self.enter_streak_start is not None else 0.0,
                 "exit_age": (now_s - self.exit_streak_start) if self.exit_streak_start is not None else 0.0,
             }
@@ -424,14 +477,24 @@ class AdaptivePeakDetector:
             if active_eu == 0:
                 return None
 
-            # Silent cold-start initialization (never fires bogus startup chime)
+            # Silent cold-start learning: ALWAYS wait a full window_s across active EU targets
+            # before leaving INIT; silent_init only suppresses chimes, never bypasses learning.
             if self.state == "INIT":
-                if silent_init or total_eu_probes >= (active_eu * min_probes):
-                    self.state = "PEAK" if peak_cond else "OFF_PEAK"
+                init_quorum = max(1, seen_eu)
+                window_elapsed = init_elapsed >= (self.window_s - 1.0)
+                quorum_ready = (ready_init_eu >= init_quorum) or (init_elapsed >= (self.window_s + 5.0))
+                if window_elapsed and quorum_ready:
+                    if peak_cond:
+                        self.state = "PEAK"
+                    elif partial_cond:
+                        self.state = "PARTIAL"
+                    else:
+                        self.state = "OFF_PEAK"
                     self.last_snapshot["state"] = self.state
+                    self.last_snapshot["learning_remaining_s"] = 0
                 return None
 
-            if self.state == "OFF_PEAK":
+            if self.state in ("OFF_PEAK", "PARTIAL"):
                 self.exit_streak_start = None
                 if peak_cond:
                     if self.enter_streak_start is None:
@@ -440,9 +503,20 @@ class AdaptivePeakDetector:
                         self.state = "PEAK"
                         self.enter_streak_start = None
                         self.last_snapshot["state"] = self.state
-                        return "PEAK_START"
+                        return None if silent_init else "PEAK_START"
                 else:
                     self.enter_streak_start = None
+                    # Silent UI update between OFF_PEAK and PARTIAL with 10s anti-flicker debounce (no audio chime)
+                    desired_st = "PARTIAL" if partial_cond else "OFF_PEAK"
+                    if self.state != desired_st:
+                        if self.partial_streak_start is None:
+                            self.partial_streak_start = now_s
+                        elif (now_s - self.partial_streak_start) >= 10.0:
+                            self.state = desired_st
+                            self.partial_streak_start = None
+                            self.last_snapshot["state"] = self.state
+                    else:
+                        self.partial_streak_start = None
 
             elif self.state == "PEAK":
                 self.enter_streak_start = None
@@ -453,7 +527,7 @@ class AdaptivePeakDetector:
                         self.state = "OFF_PEAK"
                         self.exit_streak_start = None
                         self.last_snapshot["state"] = self.state
-                        return "PEAK_END"
+                        return None if silent_init else "PEAK_END"
                 else:
                     self.exit_streak_start = None
 
@@ -466,9 +540,9 @@ class AdaptivePeakDetector:
 
 def replay_csv(
     csv_path: Path,
-    window_s: int = 30,
-    confirm_enter_s: int = 15,
-    confirm_exit_s: int = 25,
+    window_s: int = 60,
+    confirm_enter_s: int = 90,
+    confirm_exit_s: int = 90,
 ) -> Tuple[List[Tuple[str, str, Dict[str, Any]]], Dict[str, float]]:
     """Dry-run replay a CSV file through AdaptivePeakDetector (zero hardcoded baselines)."""
     det = AdaptivePeakDetector(

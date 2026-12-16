@@ -361,6 +361,8 @@ _CIDR_CARRIERS = (
     (ipaddress.IPv4Network("54.36.0.0/14"), "OVH (AS16276)"),
     (ipaddress.IPv4Network("57.128.0.0/15"), "OVH (AS16276)"),
     (ipaddress.IPv4Network("213.239.192.0/18"), "Hetzner (AS24940)"),
+    (ipaddress.IPv4Network("155.133.224.0/19"), "Valve (AS32590)"),
+    (ipaddress.IPv4Network("162.254.192.0/21"), "Valve (AS32590)"),
 )
 
 
@@ -385,6 +387,7 @@ def classify_transit_ip(ip_str: str, rdns: Optional[str] = None) -> Optional[str
             ("ovh.net", "OVH (AS16276)"),
             ("hetzner.com", "Hetzner (AS24940)"),
             ("your-server.de", "Hetzner (AS24940)"),
+            ("valve.net", "Valve (AS32590)"),
             ("one.one.one.one", "Cloudflare"),
         )
         for token, name in rdns_rules:
