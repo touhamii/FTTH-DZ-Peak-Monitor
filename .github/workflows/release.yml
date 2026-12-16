@@ -107,6 +107,10 @@ jobs:
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag $zip $sums --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+            gh release edit $tag --draft=false --latest --title "FTTH-DZ Peak Monitor $tag"
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
           } else {
-            gh release create $tag $zip $sums --title "FTTH-DZ Peak Monitor $tag" --generate-notes
+            gh release create $tag $zip $sums --title "FTTH-DZ Peak Monitor $tag" --generate-notes --latest
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
           }
