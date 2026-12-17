@@ -67,13 +67,47 @@ def _normalize_carrier(name: str) -> str:
     return s
 
 
-def _mask_html_hop_ip(hop_num: int, ip_val: str) -> str:
-    """Mask hops 1-3 to /16 in rendered HTML tables too, so user screenshots never leak exact BNG/gateway IPs."""
+def _ipv4_prefix16(ip_val: Any) -> Optional[str]:
+    """Return 'A.B.' for a public IPv4 (or masked 'A.B.x.x'), else None."""
+    s = str(ip_val or "").strip()
+    if not s or s == "*":
+        return None
+    parts = s.split(".")
+    if len(parts) != 4 or not (parts[0].isdigit() and parts[1].isdigit()):
+        return None
+    a, b = int(parts[0]), int(parts[1])
+    if not (0 <= a <= 255 and 0 <= b <= 255):
+        return None
+    if (
+        a in (0, 10, 127)
+        or (a == 100 and 64 <= b <= 127)
+        or (a == 169 and b == 254)
+        or (a == 172 and 16 <= b <= 31)
+        or (a == 192 and b == 168)
+    ):
+        return None
+    return f"{a}.{b}."
+
+
+def _in_prefixes16(ip_val: str, prefixes16: Optional[Set[str]]) -> bool:
+    if not ip_val or not prefixes16 or not is_public_ipv4(ip_val):
+        return False
+    p16 = _ipv4_prefix16(ip_val)
+    return p16 is not None and p16 in prefixes16
+
+
+def _mask_html_hop_ip(
+    hop_num: int,
+    ip_val: str,
+    participant_prefixes16: Optional[Set[str]] = None,
+    is_final_ok: bool = False,
+) -> Tuple[str, bool]:
+    """Mask hops 1-3 and any intermediate hop in the participant's /16 in rendered HTML tables."""
     if not ip_val or ip_val == "*":
-        return ip_val
-    if hop_num <= 3:
-        return mask_ipv4(ip_val, keep_octets=2)
-    return ip_val
+        return ip_val, False
+    if hop_num <= 3 or (not is_final_ok and _in_prefixes16(ip_val, participant_prefixes16)):
+        return mask_ipv4(ip_val, keep_octets=2), True
+    return ip_val, False
 
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
@@ -1569,33 +1603,118 @@ def analyze_session(
         {_normalize_carrier(str(c)) for e in route_snapshots for c in (e.get("detected_transits") or []) if c}
     )
 
-    # Detect REAL mid-session route shifts per normalized destination across ALL snapshots
+    # Detect REAL mid-session route shifts per normalized destination across ALL snapshots.
+    # Require persistence (>=2 consecutive snapshots) or corroboration by hop-count / TTL shift
+    # so a single-snapshot unanswered hop under peak packet loss never triggers a false route change.
+    ttl_shift_secs_by_tid: Dict[str, List[int]] = defaultdict(list)
+    for e in ttl_shifts:
+        tid_t = LEGACY_TARGET_MAP.get(str(e.get("target_id", "")), str(e.get("target_id", "")))
+        if tid_t:
+            ttl_shift_secs_by_tid[tid_t].append(_safe_int(e.get("sec"), 0))
+    for b in all_ttl_seg_shifts:
+        tid_t = LEGACY_TARGET_MAP.get(str(b.get("target_id", "")), str(b.get("target_id", "")))
+        if tid_t:
+            ttl_shift_secs_by_tid[tid_t].append(_safe_int(b.get("sec"), 0))
+
+    snaps_by_tid: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for snap in route_snapshots:
+        cur_traces = snap.get("traces") if isinstance(snap.get("traces"), dict) else {}
+        snap_sec = _safe_int(snap.get("sec"), 0)
+        for raw_tid, cur_hops in cur_traces.items():
+            if not isinstance(cur_hops, list):
+                continue
+            tid_r = LEGACY_TARGET_MAP.get(str(raw_tid), str(raw_tid))
+            cur_carriers = sorted(
+                {_normalize_carrier(str(h.get("carrier"))) for h in cur_hops if isinstance(h, dict) and h.get("carrier")}
+            )
+            ok_hops = [_safe_int(h.get("hop"), 0) for h in cur_hops if isinstance(h, dict) and h.get("status") == "OK" and _safe_int(h.get("hop"), 0) > 0]
+            ok_hop = ok_hops[-1] if ok_hops else None
+            snaps_by_tid[tid_r].append(
+                {
+                    "sec": snap_sec,
+                    "carriers": cur_carriers,
+                    "ok_hop": ok_hop,
+                }
+            )
+
     route_changes_detected: List[Dict[str, Any]] = []
-    if len(route_snapshots) >= 2:
-        last_carriers_by_tid: Dict[str, List[str]] = {}
-        for snap in route_snapshots:
-            cur_traces = snap.get("traces") if isinstance(snap.get("traces"), dict) else {}
-            for raw_tid, cur_hops in cur_traces.items():
-                if not isinstance(cur_hops, list):
-                    continue
-                tid_r = LEGACY_TARGET_MAP.get(str(raw_tid), str(raw_tid))
-                cur_carriers = sorted(
-                    {_normalize_carrier(str(h.get("carrier"))) for h in cur_hops if isinstance(h, dict) and h.get("carrier")}
+    for tid_r, seq in snaps_by_tid.items():
+        if len(seq) < 2:
+            continue
+        tid_ttl_secs = ttl_shift_secs_by_tid.get(tid_r, [])
+        base_carriers = seq[0]["carriers"]
+        base_ok_hop = seq[0]["ok_hop"]
+        i = 1
+        while i < len(seq):
+            cur = seq[i]
+            cur_c = cur["carriers"]
+            cur_hop = cur["ok_hop"]
+            cur_sec = cur["sec"]
+
+            carriers_diff = (cur_c != base_carriers) and bool(base_carriers or cur_c)
+            hop_changed = (
+                base_ok_hop is not None
+                and cur_hop is not None
+                and cur_hop != base_ok_hop
+            )
+            near_ttl_shift = any(abs(cur_sec - ts) <= 600 for ts in tid_ttl_secs)
+
+            if not carriers_diff and not hop_changed:
+                if base_ok_hop is None and cur_hop is not None:
+                    base_ok_hop = cur_hop
+                i += 1
+                continue
+
+            # Check whether this new state persists into the next snapshot (if one exists)
+            has_next = (i + 1) < len(seq)
+            if has_next:
+                nxt = seq[i + 1]
+                persists_carriers = (nxt["carriers"] == cur_c)
+                persists_hop = (cur_hop is not None and nxt["ok_hop"] == cur_hop)
+                reverts_to_base = (nxt["carriers"] == base_carriers) and (
+                    base_ok_hop is None or nxt["ok_hop"] in (None, base_ok_hop)
                 )
-                if tid_r not in last_carriers_by_tid:
-                    last_carriers_by_tid[tid_r] = cur_carriers
-                    continue
-                prev_carriers = last_carriers_by_tid[tid_r]
-                if prev_carriers != cur_carriers and (prev_carriers or cur_carriers):
-                    route_changes_detected.append(
-                        {
-                            "target_id": tid_r,
-                            "hms": session_sec_to_hms(_safe_int(snap.get("sec"), 0)),
-                            "from_carriers": prev_carriers,
-                            "to_carriers": cur_carriers,
-                        }
-                    )
-                    last_carriers_by_tid[tid_r] = cur_carriers
+            else:
+                persists_carriers = False
+                persists_hop = False
+                reverts_to_base = False
+
+            added_carriers = set(cur_c) - set(base_carriers)
+            is_carrier_dropout_only = carriers_diff and (not added_carriers)
+            corroborated = hop_changed or near_ttl_shift
+
+            confirmed = False
+            if reverts_to_base:
+                # Single-snapshot transient flap or loss dropout (e.g. DE-CIX hop missed once under 20% loss)
+                confirmed = False
+            elif is_carrier_dropout_only:
+                # Missing carrier label alone can just be ICMP timeout on an intermediate hop;
+                # require hop-count or TTL corroboration AND persistence (if a next snapshot exists).
+                confirmed = corroborated and (persists_carriers or persists_hop or not has_next)
+            elif added_carriers:
+                # A genuinely new carrier appeared: accept if persistent across 2+ snapshots OR corroborated by hop/TTL.
+                confirmed = persists_carriers or corroborated
+            elif hop_changed:
+                # Same carriers (or both empty) but destination hop count changed: require persistence or TTL shift.
+                confirmed = persists_hop or near_ttl_shift
+
+            if confirmed:
+                route_changes_detected.append(
+                    {
+                        "target_id": tid_r,
+                        "sec": cur_sec,
+                        "hms": session_sec_to_hms(cur_sec),
+                        "from_carriers": base_carriers,
+                        "to_carriers": cur_c,
+                        "from_hops": base_ok_hop,
+                        "to_hops": cur_hop,
+                    }
+                )
+                base_carriers = cur_c
+                if cur_hop is not None:
+                    base_ok_hop = cur_hop
+            i += 1
+    route_changes_detected.sort(key=lambda r: (r.get("sec", 0), r["target_id"]))
 
     participant: Dict[str, str] = {
         "wilaya": "Unspecified",
@@ -1893,7 +2012,7 @@ def build_html_report(report: Dict[str, Any], multiday: List[Dict[str, Any]]) ->
         max_pk_loss = max(pk_losses) if pk_losses else 0.0
         max_op_loss = max(op_losses) if op_losses else 0.0
         eu_badge_cls = "badge-ok" if max_pk_loss < 1.0 else ("badge-warn" if max_pk_loss < 5.0 else "badge-bad")
-        eu_badge_txt = "مستقر" if max_pk_loss < 1.0 else ("ارتفاع ملحوظ في الذروة" if max_pk_loss < 5.0 else "تدهور واضح في الذروة")
+        eu_badge_txt = "مستقر" if max_pk_loss < 1.0 else ("ارتفاع ملحوظ في الذروة" if max_pk_loss < 5.0 else "فقدان مرتفع في الذروة")
         l1_eu_badge = f'<span class="l1-badge {eu_badge_cls}">{eu_badge_txt}</span>'
         eu_exits = [x for x in report.get("exit_timeline", []) if x["layer"] == "eu_final"]
         if eu_exits:
@@ -1959,10 +2078,23 @@ def build_html_report(report: Dict[str, Any], multiday: List[Dict[str, Any]]) ->
                 sh_time = html_lib.escape(str(ev0["hms"]))
                 from_c = html_lib.escape(" + ".join(ev0["from_carriers"]) or "مسار سابق")
                 to_c = html_lib.escape(" + ".join(ev0["to_carriers"]) or "مسار بديل")
-                shift_note_html = (
-                    f'<div class="shift-callout">تغيّر المسار منتصف الجلسة عند <span dir="ltr" class="mono">{sh_time}</span>: '
-                    f'من <span dir="ltr" class="mono">{from_c}</span> إلى <span dir="ltr" class="mono">{to_c}</span>.</div>'
-                )
+                fh, th = ev0.get("from_hops"), ev0.get("to_hops")
+                if ev0["from_carriers"] == ev0["to_carriers"] and fh is not None and th is not None and fh != th:
+                    shift_note_html = (
+                        f'<div class="shift-callout">تغيّر طول المسار منتصف الجلسة عند <span dir="ltr" class="mono">{sh_time}</span>: '
+                        f'من <span dir="ltr" class="mono">{fh}</span> إلى <span dir="ltr" class="mono">{th}</span> قفزات '
+                        f'(<span dir="ltr" class="mono">{to_c}</span>).</div>'
+                    )
+                else:
+                    hop_sfx = (
+                        f' (<span dir="ltr" class="mono">{fh} &rarr; {th} hops</span>)'
+                        if (fh is not None and th is not None and fh != th)
+                        else ""
+                    )
+                    shift_note_html = (
+                        f'<div class="shift-callout">تغيّر المسار منتصف الجلسة عند <span dir="ltr" class="mono">{sh_time}</span>: '
+                        f'من <span dir="ltr" class="mono">{from_c}</span> إلى <span dir="ltr" class="mono">{to_c}</span>{hop_sfx}.</div>'
+                    )
                 shift_dot = ' <span class="shift-dot" title="تغيّر المسار أثناء الجلسة"></span>'
             transit_step_txt = html_lib.escape(" + ".join(cur_carriers)) if cur_carriers else "عبور دولي / محلي"
             active_c = " active" if c_idx == default_c_idx else ""
@@ -2172,6 +2304,12 @@ def build_html_report(report: Dict[str, Any], multiday: List[Dict[str, Any]]) ->
                 f'<span dir="ltr" class="mono tab-meta">{len(valid_hops)} hops &bull; {html_lib.escape(last_rtt_s)}</span>'
                 f"</button>"
             )
+            html_prefixes16 = {
+                p16
+                for ip_s in (report.get("masked_subnets") or []) + (report.get("hop2_ips") or [])
+                for p16 in (_ipv4_prefix16(ip_s),)
+                if p16
+            }
             panel_rows: List[str] = []
             for h in valid_hops:
                 hop_n = _safe_int(h.get("hop"), 0)
@@ -2182,8 +2320,13 @@ def build_html_report(report: Dict[str, Any], multiday: List[Dict[str, Any]]) ->
                     if carrier_raw
                     else '<span class="muted">--</span>'
                 )
-                safe_hop_ip = _mask_html_hop_ip(hop_n, str(h.get("ip", "")))
-                rdns_raw = "" if hop_n <= 3 else str(h.get("rdns") or "")
+                safe_hop_ip, was_masked = _mask_html_hop_ip(
+                    hop_n,
+                    str(h.get("ip", "")),
+                    participant_prefixes16=html_prefixes16,
+                    is_final_ok=(str(h.get("status", "")) == "OK"),
+                )
+                rdns_raw = "" if was_masked else str(h.get("rdns") or "")
                 rdns_html = html_lib.escape(rdns_raw) if rdns_raw else '<span class="muted">--</span>'
                 panel_rows.append(
                     f"<tr>"
@@ -3588,13 +3731,49 @@ def _mask_ip_maybe(val: Any, keep_octets: int = 2) -> Optional[str]:
     return mask_ipv4(str(val), keep_octets=keep_octets)
 
 
-def _sanitize_meta_record(ev: Dict[str, Any]) -> Dict[str, Any]:
+def _extract_participant_prefixes16(meta_paths: List[Path]) -> Set[str]:
+    """Collect participant public /16 prefixes from cf_trace, session_start gateway, and route_snapshot hops <= 3."""
+    prefixes: Set[str] = set()
+    for ev in _read_raw_meta_events(meta_paths):
+        etype = str(ev.get("event_type", ""))
+        if etype == "cf_trace":
+            for k in ("ip", "prev_ip"):
+                p16 = _ipv4_prefix16(ev.get(k))
+                if p16:
+                    prefixes.add(p16)
+        elif etype == "route_snapshot":
+            for k in ("hop2_ip", "hop3_ip", "bng_ip"):
+                p16 = _ipv4_prefix16(ev.get(k))
+                if p16:
+                    prefixes.add(p16)
+            traces = ev.get("traces")
+            if isinstance(traces, dict):
+                for hops in traces.values():
+                    if not isinstance(hops, list):
+                        continue
+                    for h in hops:
+                        if isinstance(h, dict) and _safe_int(h.get("hop"), 0) <= 3:
+                            p16 = _ipv4_prefix16(h.get("ip"))
+                            if p16:
+                                prefixes.add(p16)
+        elif etype == "session_start":
+            p16 = _ipv4_prefix16(ev.get("auto_gateway_ip"))
+            if p16:
+                prefixes.add(p16)
+    return prefixes
+
+
+def _sanitize_meta_record(
+    ev: Dict[str, Any],
+    participant_prefixes16: Optional[Set[str]] = None,
+) -> Dict[str, Any]:
     """Strict allowlist privacy sanitizer across all meta event types.
 
     Masks subscriber public IPs, auto_gateway_ip / home_ont, hop2_ip, hop3_ip, bng_ip,
-    and traceroute hops <= 3 (ip masked to /16 and rdns cleared on hops <= 3).
-    Hops >= 4 (AT internal core 172.29.x / 172.17.x and international Tier-1 routers)
-    are preserved for peering diagnostics. Unknown fields are dropped.
+    traceroute hops <= 3, and any intermediate hop inside the participant's /16 prefix
+    (ip masked to /16 and rdns cleared). Hops >= 4 outside the participant's /16 (AT
+    internal core 172.29.x / 172.17.x and international Tier-1 routers) are preserved
+    for peering diagnostics. Unknown fields are dropped.
     """
     etype = str(ev.get("event_type", ""))
     out: Dict[str, Any] = {
@@ -3647,7 +3826,11 @@ def _sanitize_meta_record(ev: Dict[str, Any]) -> Dict[str, Any]:
                         continue
                     hop_num = _safe_int(h.get("hop"), 0)
                     raw_ip = str(h.get("ip", "*"))
-                    if hop_num <= 3:
+                    hop_status = str(h.get("status", ""))
+                    should_mask = (hop_num <= 3) or (
+                        hop_status != "OK" and _in_prefixes16(raw_ip, participant_prefixes16)
+                    )
+                    if should_mask:
                         safe_ip = _mask_ip_maybe(raw_ip, 2) if raw_ip != "*" else "*"
                         safe_rdns = None
                     else:
@@ -3657,7 +3840,7 @@ def _sanitize_meta_record(ev: Dict[str, Any]) -> Dict[str, Any]:
                         {
                             "hop": hop_num,
                             "ip": safe_ip,
-                            "status": str(h.get("status", "")),
+                            "status": hop_status,
                             "rtt_ms": _safe_float(h.get("rtt_ms"), None) if h.get("rtt_ms") is not None else None,
                             "rdns": safe_rdns,
                             "carrier": str(h["carrier"]) if h.get("carrier") else None,
@@ -3748,11 +3931,20 @@ def _neutralize_csv_cell(val: str) -> str:
     return val
 
 
-def sanitize_meta_files(meta_paths: List[Path], session_date_str: Optional[str] = None) -> str:
+def sanitize_meta_files(
+    meta_paths: List[Path],
+    session_date_str: Optional[str] = None,
+    participant_prefixes16: Optional[Set[str]] = None,
+) -> str:
     """Sanitize meta JSONL events via strict allowlist, optionally sliced to 12:00 Day D -> 12:00 Day D+1."""
     s_date = _parse_date(session_date_str) if session_date_str else None
     d_str = s_date.strftime("%Y-%m-%d") if s_date else ""
     nd_str = (s_date + timedelta(days=1)).strftime("%Y-%m-%d") if s_date else ""
+    prefixes16 = (
+        set(participant_prefixes16)
+        if participant_prefixes16 is not None
+        else _extract_participant_prefixes16(meta_paths)
+    )
 
     out_lines: List[str] = []
     for mp in meta_paths:
@@ -3773,17 +3965,34 @@ def sanitize_meta_files(meta_paths: List[Path], session_date_str: Optional[str] 
                             continue
                         if _map_day_sec_to_session(parsed[0], parsed[1], d_str, nd_str, single_file_mode=False) is None:
                             continue
-                    out_lines.append(json.dumps(_sanitize_meta_record(ev), ensure_ascii=False))
+                    out_lines.append(
+                        json.dumps(_sanitize_meta_record(ev, participant_prefixes16=prefixes16), ensure_ascii=False)
+                    )
                 except json.JSONDecodeError:
                     continue
     return "\n".join(out_lines) + ("\n" if out_lines else "")
 
 
-def sanitize_and_slice_csv(csv_paths: List[Path], session_date_str: str) -> str:
-    """Slice raw CSV rows strictly to 12:00 Day D -> 12:00 Day D+1 (UTC+01:00), mask public home_ont IPs, and neutralize CSV formulas."""
+def sanitize_and_slice_csv(
+    csv_paths: List[Path],
+    session_date_str: str,
+    participant_prefixes16: Optional[Set[str]] = None,
+) -> str:
+    """Slice raw CSV rows strictly to 12:00 Day D -> 12:00 Day D+1 (UTC+01:00), mask home_ont and participant /16 reply IPs, and neutralize CSV formulas."""
     s_date = _parse_date(session_date_str) or date.today()
     d_str = s_date.strftime("%Y-%m-%d")
     nd_str = (s_date + timedelta(days=1)).strftime("%Y-%m-%d")
+    if participant_prefixes16 is None:
+        sibling_metas: List[Path] = []
+        seen_dirs: Set[Path] = set()
+        for cp in csv_paths:
+            if cp.parent not in seen_dirs:
+                seen_dirs.add(cp.parent)
+                for ds in (d_str, nd_str):
+                    mp = cp.parent / f"meta_{ds}.jsonl"
+                    if mp.exists():
+                        sibling_metas.append(mp)
+        participant_prefixes16 = _extract_participant_prefixes16(sibling_metas) if sibling_metas else set()
     out_header = [
         "timestamp_local",
         "epoch_ms",
@@ -3820,6 +4029,8 @@ def sanitize_and_slice_csv(csv_paths: List[Path], session_date_str: str) -> str:
                         ip_val = mask_ipv4(ip_val, keep_octets=2)
                     if rep_ip and is_public_ipv4(rep_ip):
                         rep_ip = mask_ipv4(rep_ip, keep_octets=2)
+                elif rep_ip and rep_ip != ip_val and _in_prefixes16(rep_ip, participant_prefixes16):
+                    rep_ip = mask_ipv4(rep_ip, keep_octets=2)
                 sid = (row.get("session_id") or "").strip()
                 mono_s = (row.get("mono_s") or "").strip()
                 extra = row.get(None)
@@ -3858,8 +4069,23 @@ def export_share_bundle(
 
     summary_obj = build_compact_summary_json(report)
     summary_text = json.dumps(summary_obj, indent=2, ensure_ascii=False)
-    sanitized_meta = sanitize_meta_files(report.get("source_metas", []), session_date_str=report["session_date"])
-    sliced_csv = sanitize_and_slice_csv(report.get("source_csvs", []), session_date_str=report["session_date"])
+    source_metas = report.get("source_metas", [])
+    participant_prefixes16 = _extract_participant_prefixes16(source_metas)
+    for ip_s in (report.get("masked_subnets") or []) + (report.get("hop2_ips") or []):
+        p16 = _ipv4_prefix16(ip_s)
+        if p16:
+            participant_prefixes16.add(p16)
+
+    sanitized_meta = sanitize_meta_files(
+        source_metas,
+        session_date_str=report["session_date"],
+        participant_prefixes16=participant_prefixes16,
+    )
+    sliced_csv = sanitize_and_slice_csv(
+        report.get("source_csvs", []),
+        session_date_str=report["session_date"],
+        participant_prefixes16=participant_prefixes16,
+    )
 
     included: List[str] = []
     with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:

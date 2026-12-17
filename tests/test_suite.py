@@ -715,6 +715,120 @@ class TestTimestampsPrivacyAndReliability(unittest.TestCase):
             with patch.object(uc, "fetch_latest_version", return_value=None):
                 self.assertIsNone(uc.check_for_update(app_d2, local_version="1.0.1"))
 
+    def test_prefix_masking_for_csv_reply_ip_and_hop4_in_subscriber_prefix(self) -> None:
+        """BNG reply_ip in CSV (e.g. NET_UNREACH) and hop>=4 inside participant /16 must be masked; Tier-1 kept."""
+        with tempfile.TemporaryDirectory() as td:
+            logs_dir = Path(td)
+            ep = _make_epoch_ms(15, 21, 0)
+            meta_p = logs_dir / "meta_2026-12-15.jsonl"
+            meta_p.write_text(
+                "\n".join([
+                    json.dumps({
+                        "timestamp_local": "2026-12-15 21:00:00.000",
+                        "epoch_ms": ep,
+                        "event_type": "cf_trace",
+                        "ip": "197.114.x.x",
+                        "colo": "ALG",
+                        "loc": "DZ",
+                    }),
+                    json.dumps({
+                        "timestamp_local": "2026-12-15 21:00:05.000",
+                        "epoch_ms": ep + 5000,
+                        "event_type": "route_snapshot",
+                        "reason": "startup",
+                        "hop2_ip": "197.114.128.1",
+                        "detected_transits": ["Cogent (AS174)"],
+                        "traces": {
+                            "eu_frankfurt": [
+                                {"hop": 1, "ip": "192.168.1.1", "status": "TTL_EXPIRED", "rtt_ms": 0.5, "rdns": "lan.local", "carrier": None},
+                                {"hop": 4, "ip": "197.114.200.5", "status": "TTL_EXPIRED", "rtt_ms": 9.0, "rdns": "bng4-bejaia.at.dz", "carrier": None},
+                                {"hop": 8, "ip": "130.117.49.189", "status": "TTL_EXPIRED", "rtt_ms": 36.0, "rdns": "atlas.cogentco.com", "carrier": "Cogent (AS174)"},
+                            ]
+                        },
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            csv_p = logs_dir / "ping_2026-12-15.csv"
+            with open(csv_p, "w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                w.writerow(pm.CSV_HEADER)
+                # Subscriber BNG NET_UNREACH on an EU target -> reply_ip MUST be masked!
+                w.writerow(["2026-12-15 21:00:00.000", ep, "eu_frankfurt", "108.61.210.117", "NET_UNREACH", "", "", "197.114.0.1", "s1", "1.0"])
+                # Distant Tier-1 HOST_UNREACH -> reply_ip stays unmasked for diagnostics!
+                w.writerow(["2026-12-15 21:00:01.000", ep + 1000, "eu_madrid", "208.76.222.30", "HOST_UNREACH", "", "", "195.22.198.20", "s1", "2.0"])
+
+            san_meta = al.sanitize_meta_files([meta_p], session_date_str="2026-12-15")
+            rs = [json.loads(ln) for ln in san_meta.splitlines() if '"route_snapshot"' in ln][0]
+            hops = rs["traces"]["eu_frankfurt"]
+            self.assertEqual(hops[1]["ip"], "197.114.x.x")
+            self.assertIsNone(hops[1]["rdns"])
+            self.assertEqual(hops[2]["ip"], "130.117.49.189")
+            self.assertEqual(hops[2]["rdns"], "atlas.cogentco.com")
+
+            # Sibling meta auto-discovery masks BNG reply_ip even without explicit prefix argument
+            sliced = al.sanitize_and_slice_csv([csv_p], "2026-12-15")
+            rows = list(csv.DictReader(io.StringIO(sliced)))
+            self.assertEqual(rows[0]["reply_ip"], "197.114.x.x")
+            self.assertEqual(rows[1]["reply_ip"], "195.22.198.20")
+
+    def test_route_change_detector_rejects_single_snapshot_loss_dropout(self) -> None:
+        """Single-snapshot DE-CIX timeout under loss (21:10:49) must NOT fire; real hop/TTL shift (22:34) MUST fire."""
+        cfg = al.load_config(APP_DIR / "config.json")
+        with tempfile.TemporaryDirectory() as td:
+            logs_dir = Path(td)
+            def _mk_trace(with_decix: bool, final_hop: int) -> list:
+                hops = [{"hop": 1, "ip": "192.168.1.1", "status": "TTL_EXPIRED", "rtt_ms": 0.5, "rdns": None, "carrier": None}]
+                if with_decix:
+                    hops.append({"hop": 9, "ip": "80.81.193.1", "status": "TTL_EXPIRED", "rtt_ms": 50.0, "rdns": "de-cix.net", "carrier": "DE-CIX Frankfurt"})
+                hops.append({"hop": final_hop, "ip": "108.61.210.117", "status": "OK", "rtt_ms": 48.0, "rdns": None, "carrier": None})
+                return hops
+
+            meta_events = [
+                {"timestamp_local": "2026-12-15 20:40:00.000", "epoch_ms": _make_epoch_ms(15, 20, 40), "event_type": "route_snapshot", "reason": "startup", "traces": {"eu_frankfurt": _mk_trace(True, 14)}},
+                # Transient dropout under loss (same 14 hops, DE-CIX returns next snapshot)
+                {"timestamp_local": "2026-12-15 21:10:49.000", "epoch_ms": _make_epoch_ms(15, 21, 10, 49), "event_type": "route_snapshot", "reason": "periodic_30m", "traces": {"eu_frankfurt": _mk_trace(False, 14)}},
+                {"timestamp_local": "2026-12-15 21:41:00.000", "epoch_ms": _make_epoch_ms(15, 21, 41), "event_type": "route_snapshot", "reason": "periodic_30m", "traces": {"eu_frankfurt": _mk_trace(True, 14)}},
+                # Real route shift at 22:34:43 (14 -> 13 hops, persists across 2 snapshots)
+                {"timestamp_local": "2026-12-15 22:34:43.000", "epoch_ms": _make_epoch_ms(15, 22, 34, 43), "event_type": "route_snapshot", "reason": "startup", "traces": {"eu_frankfurt": _mk_trace(False, 13)}},
+                {"timestamp_local": "2026-12-15 23:04:43.000", "epoch_ms": _make_epoch_ms(15, 23, 4, 43), "event_type": "route_snapshot", "reason": "periodic_30m", "traces": {"eu_frankfurt": _mk_trace(False, 13)}},
+            ]
+            (logs_dir / "meta_2026-12-15.jsonl").write_text(
+                "\n".join(json.dumps(e) for e in meta_events) + "\n", encoding="utf-8"
+            )
+            with open(logs_dir / "ping_2026-12-15.csv", "w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                w.writerow(pm.CSV_HEADER)
+                ep = _make_epoch_ms(15, 20, 40)
+                w.writerow(["2026-12-15 20:40:00.000", ep, "home_ont", "192.168.1.1", "OK", "0.5", "64", "192.168.1.1", "s1", "1.0"])
+                w.writerow(["2026-12-15 20:40:00.000", ep, "eu_frankfurt", "108.61.210.117", "OK", "48.0", "51", "108.61.210.117", "s1", "1.0"])
+
+            rep = al.analyze_session(logs_dir, "2026-12-15", cfg)
+            changes = [c for c in rep["route_changes_detected"] if c["target_id"] == "eu_frankfurt"]
+            self.assertEqual(len(changes), 1, f"Expected exactly 1 real route shift, got: {changes}")
+            self.assertEqual(changes[0]["hms"], "22:34:43")
+
+    def test_ar1_null_multitrial_false_positive_rate_bound(self) -> None:
+        """Multi-trial (N=40) AR(1) phi=0.97 null must keep false-positive rate <= 15%."""
+        n_trials = 40
+        fp = 0
+        phi = 0.97
+        sigma = math.sqrt(1.0 - phi * phi) * 8.0
+        secs = list(range(25000, 28600))
+        for seed in range(n_trials):
+            rng = random.Random(7000 + seed)
+            x = 0.0
+            rtts = []
+            for _ in range(3600):
+                x = phi * x + rng.gauss(0.0, sigma)
+                rtts.append(int(round(max(10.0, 45.0 + x) * 10.0)))
+            tr = al.estimate_transition(
+                secs, rtts, set(), approx_sec=26800, direction="exit", baseline_ms=45.0
+            )
+            if tr is not None:
+                fp += 1
+        self.assertLessEqual(fp / n_trials, 0.15, f"AR(1) phi=0.97 FP rate too high: {fp}/{n_trials}")
+
 
 if __name__ == "__main__":
     unittest.main()

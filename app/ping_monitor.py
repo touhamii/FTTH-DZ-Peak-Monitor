@@ -59,7 +59,7 @@ try:
 except Exception:
     _peak_alert_mod = None
 
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.1.2"
 
 
 def _peak_alert_pref_path(root_dir: Path) -> Path:

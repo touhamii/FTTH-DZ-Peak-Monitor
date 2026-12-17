@@ -1,5 +1,5 @@
 {
-  "version": "1.1.1",
+  "version": "1.1.2",
   "interval_seconds": 1.0,
   "timeout_ms": 1000,
   "payload_bytes": 32,
@@ -123,8 +123,8 @@
     },
     {
       "id": "cs2_london",
-      "label": "CS2 London (Valve SDR via Orange)",
-      "label_ar": "لندن — خادم فالف الرسمي عبر أورانج",
+      "label": "CS2 London (Valve SDR Official)",
+      "label_ar": "لندن — خادم فالف الرسمي",
       "host": "162.254.196.66",
       "ip": "162.254.196.66",
       "layer": "eu_final",
