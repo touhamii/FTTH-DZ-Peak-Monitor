@@ -39,6 +39,12 @@ if str(_APP_DIR) not in sys.path:
     sys.path.insert(0, str(_APP_DIR))
 
 from icmp_win32 import REMOTE_ICMP_STATUSES, is_public_ipv4, mask_ipv4  # noqa: E402
+from wan_events import (  # noqa: E402
+    detect_dead_target_intervals,
+    detect_host_stalls,
+    detect_wan_blackouts,
+    get_corridor_map,
+)
 
 # Map legacy v1.0-alpha target IDs to neutral geographic IDs for backward compatibility
 LEGACY_TARGET_MAP = {
@@ -58,6 +64,11 @@ PEAK_START_S = 7 * 3600       # 19:00:00
 PEAK_END_S = 11 * 3600        # 23:00:00
 EVENING_COV_START_S = 6 * 3600 + 30 * 60   # 18:30:00
 EVENING_COV_END_S = 11 * 3600 + 30 * 60    # 23:30:00
+WORST_HOUR_START_S = 6 * 3600              # 18:00:00 Day D
+WORST_HOUR_END_S = 14 * 3600               # 02:00:00 Day D+1 (midnight-safe for Ramadan/summer)
+WORST_HOUR_LEN_S = 3600
+WORST_HOUR_STRIDE_S = 300                  # 5-minute sliding stride
+WORST_HOUR_MIN_VALID_MINS = 45             # >= 45 valid minutes required per 60-min window
 
 
 def _normalize_carrier(name: str) -> str:
@@ -1099,15 +1110,23 @@ def compute_minute_buckets(
 
 
 def estimate_baseline(secs: List[int], rtts_code: List[int], dirty_secs: Set[int]) -> Optional[float]:
-    """Estimate clean off-peak baseline RTT (ms), preferring <18:00 or >=23:30."""
+    """Estimate clean off-peak baseline RTT (ms), preferring 02:00-17:59 (fallback >=23:30 on short evening sessions)."""
     offpeak = [
         r / 10.0
         for s, r in zip(secs, rtts_code)
-        if r >= 0 and s not in dirty_secs and (s < 6 * 3600 or s >= 11 * 3600 + 1800)
+        if r >= 0 and s not in dirty_secs and (s < 6 * 3600 or s >= 14 * 3600)
     ]
     if len(offpeak) >= 60:
         offpeak.sort()
         return round(percentile(offpeak, 25.0) or offpeak[0], 1)
+    late_fallback = [
+        r / 10.0
+        for s, r in zip(secs, rtts_code)
+        if r >= 0 and s not in dirty_secs and (s < 6 * 3600 or s >= 11 * 3600 + 1800)
+    ]
+    if len(late_fallback) >= 60:
+        late_fallback.sort()
+        return round(percentile(late_fallback, 25.0) or late_fallback[0], 1)
     all_ok = sorted(r / 10.0 for s, r in zip(secs, rtts_code) if r >= 0 and s not in dirty_secs)
     if not all_ok:
         return None
@@ -1307,6 +1326,229 @@ def detect_target_transitions(
     }
 
 
+def compute_sliding_worst_hour(
+    clean_secs: List[int],
+    clean_rtts: List[int],
+    window_start_s: int = WORST_HOUR_START_S,
+    window_end_s: int = WORST_HOUR_END_S,
+) -> Optional[Dict[str, Any]]:
+    """Find worst sliding 60-min window (5-min stride) in [18:00, 02:00] ranked by (loss_pct, p95_ms)."""
+    if not clean_secs:
+        return None
+    # Group clean samples into 1-minute buckets inside [window_start_s, window_end_s)
+    min_tot: Dict[int, int] = defaultdict(int)
+    min_drops: Dict[int, int] = defaultdict(int)
+    min_ok: Dict[int, List[float]] = defaultdict(list)
+    for s, r in zip(clean_secs, clean_rtts):
+        if not (window_start_s <= s < window_end_s):
+            continue
+        m = s // 60
+        min_tot[m] += 1
+        if r >= 0:
+            min_ok[m].append(r / 10.0)
+        elif r in (RTT_TIMEOUT, RTT_NET_ERR):
+            min_drops[m] += 1
+
+    if len(min_tot) < WORST_HOUR_MIN_VALID_MINS:
+        return None
+
+    best_key: Optional[Tuple[float, float]] = None
+    best_win: Optional[Dict[str, Any]] = None
+    for w0 in range(window_start_s, window_end_s - WORST_HOUR_LEN_S + 1, WORST_HOUR_STRIDE_S):
+        w1 = w0 + WORST_HOUR_LEN_S
+        m0 = w0 // 60
+        m1 = w1 // 60
+        valid_mins = 0
+        tot = 0
+        drops = 0
+        ok_vals: List[float] = []
+        for m in range(m0, m1):
+            cnt = min_tot.get(m, 0)
+            if cnt >= 10:
+                valid_mins += 1
+                tot += cnt
+                drops += min_drops.get(m, 0)
+                ok_vals.extend(min_ok.get(m, ()))
+        if valid_mins < WORST_HOUR_MIN_VALID_MINS or tot == 0:
+            continue
+        loss_pct = round((drops / tot) * 100.0, 2)
+        ok_vals.sort()
+        p95 = round(percentile(ok_vals, 95.0), 1) if ok_vals else 0.0
+        med = round(statistics.median(ok_vals), 1) if ok_vals else None
+        key = (loss_pct, p95)
+        if best_key is None or key > best_key:
+            best_key = key
+            best_win = {
+                "start_sec": w0,
+                "end_sec": w1,
+                "window_hms": f"{session_sec_to_hms(w0)[:5]}–{session_sec_to_hms(w1)[:5]}",
+                "loss_pct": loss_pct,
+                "p95_ms": p95 if ok_vals else None,
+                "med_ms": med,
+                "valid_mins": valid_mins,
+            }
+    return best_win
+
+
+CORRIDOR_META: Tuple[Tuple[str, str, str], ...] = (
+    ("es_madrid", "ES", "مدريد — إسبانيا"),
+    ("fr_paris", "FR", "باريس — فرنسا"),
+    ("de_frankfurt", "DE", "فرانكفورت — ألمانيا"),
+    ("nl_amsterdam", "NL", "أمستردام — هولندا"),
+    ("uk_london", "UK", "لندن — بريطانيا"),
+)
+
+
+def compute_aggregate_eu_worst_hour(
+    targets_report: Dict[str, Dict[str, Any]],
+    window_start_s: int = WORST_HOUR_START_S,
+    window_end_s: int = WORST_HOUR_END_S,
+) -> Optional[Dict[str, Any]]:
+    """Headline untrimmed aggregate EU worst sliding 60-min window across active non-dead EU final targets.
+
+    Dead target intervals are already excluded upstream via eff_dirty before bucket generation,
+    so no one-sided outlier trimming is applied (prevents hiding single-corridor or endpoint collapses).
+    Also reports the single worst EU endpoint alongside the untrimmed aggregate.
+    """
+    eu_trs = [tr for tr in targets_report.values() if tr.get("layer") == "eu_final" and tr.get("buckets")]
+    if not eu_trs:
+        return None
+    per_min_losses: Dict[int, List[float]] = defaultdict(list)
+    per_min_p95: Dict[int, List[float]] = defaultdict(list)
+    for tr in eu_trs:
+        for b in tr.get("buckets", []):
+            s = _safe_int(b.get("sec"), -1)
+            if not (window_start_s <= s < window_end_s):
+                continue
+            m = s // 60
+            if _safe_int(b.get("sent"), 0) >= 10:
+                per_min_losses[m].append(_safe_float(b.get("loss_pct"), 0.0))
+                if b.get("p95") is not None:
+                    per_min_p95[m].append(_safe_float(b.get("p95"), 0.0))
+                elif b.get("med") is not None:
+                    per_min_p95[m].append(_safe_float(b.get("med"), 0.0))
+
+    if len(per_min_losses) < WORST_HOUR_MIN_VALID_MINS:
+        return None
+
+    # Identify worst single EU endpoint across the session's worst sliding hour
+    worst_ep: Optional[Tuple[Tuple[float, float], str, Dict[str, Any]]] = None
+    for tr in eu_trs:
+        wph = tr.get("worst_peak_hour")
+        if not wph:
+            continue
+        k = (float(wph.get("loss_pct", 0.0)), float(wph.get("p95_ms") or 0.0))
+        if worst_ep is None or k > worst_ep[0]:
+            worst_ep = (k, str(tr["id"]), wph)
+
+    best_key: Optional[Tuple[float, float]] = None
+    best_win: Optional[Dict[str, Any]] = None
+    for w0 in range(window_start_s, window_end_s - WORST_HOUR_LEN_S + 1, WORST_HOUR_STRIDE_S):
+        w1 = w0 + WORST_HOUR_LEN_S
+        m0 = w0 // 60
+        m1 = w1 // 60
+        m_losses: List[float] = []
+        m_p95s: List[float] = []
+        for m in range(m0, m1):
+            ls = per_min_losses.get(m, ())
+            if not ls:
+                continue
+            m_losses.append(sum(ls) / len(ls))
+            ps = per_min_p95.get(m, ())
+            if ps:
+                m_p95s.append(statistics.median(ps))
+        if len(m_losses) < WORST_HOUR_MIN_VALID_MINS:
+            continue
+        avg_loss = round(sum(m_losses) / len(m_losses), 2)
+        p95_med = round(statistics.median(m_p95s), 1) if m_p95s else 0.0
+        key = (avg_loss, p95_med)
+        if best_key is None or key > best_key:
+            best_key = key
+            best_win = {
+                "start_sec": w0,
+                "end_sec": w1,
+                "window_hms": f"{session_sec_to_hms(w0)[:5]}–{session_sec_to_hms(w1)[:5]}",
+                "loss_pct": avg_loss,
+                "p95_ms": p95_med if m_p95s else None,
+                "valid_mins": len(m_losses),
+                "worst_target_id": worst_ep[1] if worst_ep else None,
+                "worst_target_loss_pct": worst_ep[2]["loss_pct"] if worst_ep else None,
+                "worst_target_window_hms": worst_ep[2]["window_hms"] if worst_ep else None,
+                "worst_target_p95_ms": worst_ep[2].get("p95_ms") if worst_ep else None,
+            }
+    return best_win
+
+
+def compute_corridor_summary(targets_report: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Build per-corridor summary ranked by worst member (never averaging away an intra-city/endpoint collapse)."""
+    by_corr: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for tr in targets_report.values():
+        if tr.get("layer") != "eu_final":
+            continue
+        corr = tr.get("corridor") or "other"
+        by_corr[str(corr)].append(tr)
+
+    known_meta = {c: (code, ar) for c, code, ar in CORRIDOR_META}
+    ordered_corrs = [c for c, _, _ in CORRIDOR_META if c in by_corr]
+    for c in sorted(by_corr):
+        if c not in ordered_corrs:
+            ordered_corrs.append(c)
+
+    summary: List[Dict[str, Any]] = []
+    for corr in ordered_corrs:
+        code, label_ar = known_meta.get(corr, (corr.upper()[:4], corr))
+        members_raw = by_corr[corr]
+
+        def _rank_member(t: Dict[str, Any]) -> Tuple[float, float, float]:
+            wph = t.get("worst_peak_hour") or {}
+            w_loss = float(wph.get("loss_pct")) if wph.get("loss_pct") is not None else -1.0
+            pk_loss = float(t.get("peak_loss_pct")) if t.get("peak_loss_pct") is not None else float(t.get("loss_pct") or 0.0)
+            pk_rtt = float(t.get("peak_med_ms") or t.get("med_ms") or 0.0)
+            return (max(w_loss, pk_loss), pk_loss, pk_rtt)
+
+        members_sorted = sorted(members_raw, key=_rank_member, reverse=True)
+        worst = members_sorted[0]
+        w_wph = worst.get("worst_peak_hour")
+        member_rows = []
+        for m in members_sorted:
+            mw = m.get("worst_peak_hour")
+            member_rows.append({
+                "id": m["id"],
+                "label_ar": m.get("label_ar", m["id"]),
+                "peak_loss_pct": m.get("peak_loss_pct"),
+                "peak_med_ms": m.get("peak_med_ms"),
+                "offpeak_loss_pct": m.get("offpeak_loss_pct"),
+                "offpeak_med_ms": m.get("offpeak_med_ms"),
+                "loss_pct": m.get("loss_pct"),
+                "worst_peak_hour": mw,
+            })
+
+        worst_headline_loss = (
+            float(w_wph["loss_pct"])
+            if (w_wph and w_wph.get("loss_pct") is not None)
+            else (
+                float(worst["peak_loss_pct"])
+                if worst.get("peak_loss_pct") is not None
+                else float(worst.get("loss_pct") or 0.0)
+            )
+        )
+        summary.append({
+            "corridor": corr,
+            "code": code,
+            "label_ar": label_ar,
+            "member_count": len(member_rows),
+            "worst_target_id": worst["id"],
+            "worst_headline_loss_pct": round(worst_headline_loss, 2),
+            "worst_peak_loss_pct": worst.get("peak_loss_pct"),
+            "worst_peak_med_ms": worst.get("peak_med_ms"),
+            "worst_hour_loss_pct": w_wph.get("loss_pct") if w_wph else None,
+            "worst_hour_window_hms": w_wph.get("window_hms") if w_wph else None,
+            "worst_hour_p95_ms": w_wph.get("p95_ms") if w_wph else None,
+            "members": member_rows,
+        })
+    return summary
+
+
 def analyze_session(
     logs_dir: Path,
     session_date_str: str,
@@ -1394,6 +1636,75 @@ def analyze_session(
         if tid not in ordered_ids:
             ordered_ids.append(tid)
 
+    # Shared WAN blackout/outage, host-stall, and corridor-aware dead-target interval detection (wan_events.py)
+    corridor_map = get_corridor_map(cfg_map)
+    per_target_sec_ok: Dict[str, Dict[int, bool]] = {}
+    per_target_mono: Dict[str, Tuple[List[int], List[Optional[float]]]] = {}
+    for tid, bucket in raw_data.items():
+        smap: Dict[int, bool] = {}
+        for s, r in zip(bucket["sec"], bucket["rtt"]):
+            if r == RTT_LOCAL_ERR:
+                continue
+            smap[s] = (r >= 0)
+        per_target_sec_ok[tid] = smap
+        per_target_mono[tid] = (bucket["sec"], bucket["mono"])
+
+    host_stall_secs = detect_host_stalls(per_target_mono)
+    wan_target_ids = [
+        tid for tid in ordered_ids
+        if cfg_map.get(tid, {}).get("layer", "unknown") != "control"
+        and not bool(cfg_map.get(tid, {}).get("is_router_hop", False))
+    ]
+    eu_final_ids = [
+        tid for tid in ordered_ids
+        if cfg_map.get(tid, {}).get("layer", "unknown") == "eu_final"
+    ]
+    home_ont_sec_ok = per_target_sec_ok.get("home_ont")
+    all_route_chg_secs = (
+        set(global_route_shift_secs)
+        | {int(e.get("sec", 0)) for e in ttl_shifts}
+    )
+
+    # First-pass WAN detection -> interval dead-target detection -> second-pass WAN excluding dead intervals
+    wan_res_init = detect_wan_blackouts(
+        per_target_sec_ok=per_target_sec_ok,
+        wan_target_ids=wan_target_ids,
+        home_ont_sec_ok=home_ont_sec_ok,
+        host_stall_secs=host_stall_secs,
+        route_or_ip_change_secs=all_route_chg_secs,
+    )
+    dead_intervals, corridor_outages = detect_dead_target_intervals(
+        per_target_sec_ok=per_target_sec_ok,
+        eu_target_ids=eu_final_ids,
+        corridor_map=corridor_map,
+        exclude_secs=dirty_local_secs | wan_res_init["core_reconnect_secs"] | wan_res_init["core_outage_secs"],
+    )
+    wan_res = (
+        detect_wan_blackouts(
+            per_target_sec_ok=per_target_sec_ok,
+            wan_target_ids=wan_target_ids,
+            home_ont_sec_ok=home_ont_sec_ok,
+            host_stall_secs=host_stall_secs,
+            route_or_ip_change_secs=all_route_chg_secs,
+            dead_intervals=dead_intervals,
+        )
+        if dead_intervals
+        else wan_res_init
+    )
+
+    # Format human-readable HMS on WAN & corridor events
+    for ev in wan_res["events"]:
+        ev["start_hms"] = session_sec_to_hms(ev["start_sec"])
+        ev["end_hms"] = session_sec_to_hms(ev["end_sec"])
+    for co in corridor_outages:
+        co["start_hms"] = session_sec_to_hms(co["start_sec"])
+        co["end_hms"] = session_sec_to_hms(co["end_sec"])
+
+    wan_seg_split_secs = sorted(
+        set(restart_secs)
+        | {ev["end_sec"] + 1 for ev in wan_res["events"]}
+    )
+
     targets_report: Dict[str, Dict[str, Any]] = {}
     all_secs: List[int] = []
     evening_secs_seen: Set[int] = set()
@@ -1414,13 +1725,23 @@ def analyze_session(
         layer = t_cfg.get("layer", "unknown")
         is_router_hop = bool(t_cfg.get("is_router_hop", False))
 
-        eff_dirty = set() if layer == "control" else dirty_local_secs
+        t_wan_reconn = set() if layer == "control" else wan_res["per_target_reconnect_secs"].get(tid, set())
+        t_wan_outage = set() if layer == "control" else wan_res["per_target_outage_secs"].get(tid, set())
+        t_dead_spans = dead_intervals.get(tid, [])
+        t_dead_secs: Set[int] = set()
+        for d0, d1 in t_dead_spans:
+            t_dead_secs.update(range(d0, d1 + 1))
+
+        eff_dirty = set() if layer == "control" else (dirty_local_secs | t_wan_reconn | t_wan_outage | t_dead_secs)
 
         clean_secs: List[int] = []
         clean_rtts: List[int] = []
         local_err_cnt = 0
         remote_err_cnt = 0
-        excluded_cnt = 0
+        excluded_local_cnt = 0
+        excluded_wan_reconn_cnt = 0
+        excluded_wan_outage_cnt = 0
+        excluded_dead_cnt = 0
 
         for s, r in zip(secs, rtts):
             if r == RTT_LOCAL_ERR:
@@ -1431,12 +1752,23 @@ def analyze_session(
                 evening_secs_seen.add(s)
             if r == RTT_NET_ERR:
                 remote_err_cnt += 1
-            if s in eff_dirty:
-                excluded_cnt += 1
-                continue
+            if layer != "control":
+                if s in dirty_local_secs:
+                    excluded_local_cnt += 1
+                    continue
+                if s in t_wan_reconn:
+                    excluded_wan_reconn_cnt += 1
+                    continue
+                if s in t_wan_outage:
+                    excluded_wan_outage_cnt += 1
+                    continue
+                if s in t_dead_secs:
+                    excluded_dead_cnt += 1
+                    continue
             clean_secs.append(s)
             clean_rtts.append(r)
 
+        excluded_cnt = excluded_local_cnt
         sent_clean = len(clean_rtts)
         ok_ms = sorted(v / 10.0 for v in clean_rtts if v >= 0)
         timeouts = sum(1 for v in clean_rtts if v == RTT_TIMEOUT)
@@ -1452,7 +1784,7 @@ def analyze_session(
             }
         )
         segments, seg_boundaries = _detect_target_segments(
-            secs, rtts, ttls, sids, eff_dirty, restart_secs, target_ttl_event_secs
+            secs, rtts, ttls, sids, eff_dirty, wan_seg_split_secs, target_ttl_event_secs
         )
         for b in seg_boundaries:
             if b.get("reason") == "gap" and b.get("gap_s", 0) >= 60:
@@ -1499,12 +1831,22 @@ def analyze_session(
         peak_avg = round(sum(peak_ok) / len(peak_ok), 1) if peak_ok else None
         peak_med = round(statistics.median(peak_ok), 1) if peak_ok else None
 
-        off_r = [r for s, r in zip(clean_secs, clean_rtts) if s < 6 * 3600 or s >= EVENING_COV_END_S]
+        # Off-peak: prefer unified 02:00-17:59 (s < 18:00 or s >= 02:00 D+1); fallback to 23:30+ on short evening sessions
+        off_r_strict = [r for s, r in zip(clean_secs, clean_rtts) if s < 6 * 3600 or s >= WORST_HOUR_END_S]
+        off_r = off_r_strict if len(off_r_strict) >= 120 else [
+            r for s, r in zip(clean_secs, clean_rtts) if s < 6 * 3600 or s >= EVENING_COV_END_S
+        ]
         off_ok = [r / 10.0 for r in off_r if r >= 0]
         off_drops = sum(1 for r in off_r if r in (RTT_TIMEOUT, RTT_NET_ERR))
         off_loss = round(off_drops / len(off_r) * 100.0, 2) if off_r else None
         off_avg = round(sum(off_ok) / len(off_ok), 1) if off_ok else None
         off_med = round(statistics.median(off_ok), 1) if off_ok else None
+
+        worst_peak_hour = (
+            None
+            if layer == "control"
+            else compute_sliding_worst_hour(clean_secs, clean_rtts)
+        )
 
         # Mask public/PPPoE home_ont IP in target display if non-RFC1918
         disp_ip = t_raw["ip"] or t_cfg.get("ip", "")
@@ -1517,6 +1859,7 @@ def analyze_session(
             "label_ar": t_cfg.get("label_ar", tid),
             "ip": disp_ip,
             "layer": layer,
+            "corridor": corridor_map.get(tid),
             "is_router_hop": is_router_hop,
             "color": t_cfg.get("color", "#38bdf8"),
             "sent": sent_clean,
@@ -1525,6 +1868,13 @@ def analyze_session(
             "remote_errors": remote_err_cnt,
             "local_errors": local_err_cnt,
             "excluded_local_samples": excluded_cnt,
+            "excluded_wan_reconnect_samples": excluded_wan_reconn_cnt,
+            "excluded_wan_outage_samples": excluded_wan_outage_cnt,
+            "excluded_dead_samples": excluded_dead_cnt,
+            "dead_intervals": [
+                {"start_hms": session_sec_to_hms(d0), "end_hms": session_sec_to_hms(d1), "duration_s": d1 - d0 + 1}
+                for d0, d1 in t_dead_spans
+            ],
             "loss_pct": loss_pct,
             "baseline_ms": baseline,
             "avg_ms": round(sum(ok_ms) / len(ok_ms), 1) if ok_ms else None,
@@ -1537,6 +1887,7 @@ def analyze_session(
             "offpeak_avg_ms": off_avg,
             "offpeak_med_ms": off_med,
             "offpeak_loss_pct": off_loss,
+            "worst_peak_hour": worst_peak_hour,
             "segment_count": len(segments),
             "segment_boundaries": seg_boundaries,
             "buckets": buckets,
@@ -1544,6 +1895,9 @@ def analyze_session(
             "sec": secs,
             "rtt": rtts,
         }
+
+    eu_worst_peak_hour = compute_aggregate_eu_worst_hour(targets_report)
+    corridor_summary = compute_corridor_summary(targets_report)
 
     # Strictly end-to-end targets ONLY (exclude control AND CoPP-prone router hops!)
     e2e_entries = [
@@ -1762,7 +2116,7 @@ def analyze_session(
         else:
             session_outage_gaps[-1]["gap_s"] = max(session_outage_gaps[-1]["gap_s"], g["gap_s"])
 
-    major_outage = any(g["gap_s"] >= 300 for g in session_outage_gaps)
+    major_outage = any(g["gap_s"] >= 300 for g in session_outage_gaps) or bool(wan_res["outage_events"])
     restart_count = max(0, len(session_starts) - 1)
     has_route_change = bool(route_changes_detected or all_ttl_seg_shifts or colo_shifts or ip_changes)
     clock_drift_warn = clock_model.max_abs_offset_s > 15.0
@@ -1771,6 +2125,13 @@ def analyze_session(
         "restart_count": restart_count,
         "outage_gaps": session_outage_gaps,
         "major_outage": major_outage,
+        "wan_reconnect_events": wan_res["reconnect_events"],
+        "wan_outage_events": wan_res["outage_events"],
+        "excluded_wan_reconnect_secs": len(wan_res["core_reconnect_secs"]),
+        "wan_outage_secs": len(wan_res["core_outage_secs"]),
+        "host_stall_events": wan_res["host_stall_events"],
+        "corridor_outages": corridor_outages,
+        "intl_outage_events": wan_res["intl_outage_events"],
         "sleep_gap_count": len(sleep_gaps),
         "ttl_shift_count": len(ttl_shifts) + len(all_ttl_seg_shifts),
         "route_changes": route_changes_detected,
@@ -1836,6 +2197,11 @@ def analyze_session(
         "vpn_or_warp_detected": vpn_or_warp_detected,
         "sleep_gaps": sleep_gaps,
         "excluded_local_secs": len(dirty_local_secs),
+        "excluded_wan_reconnect_secs": len(wan_res["core_reconnect_secs"]),
+        "wan_outage_secs": len(wan_res["core_outage_secs"]),
+        "eu_worst_peak_hour": eu_worst_peak_hour,
+        "corridor_summary": corridor_summary,
+        "corridor_outages": corridor_outages,
         "evening_coverage_pct": evening_coverage_pct,
         "start_sec": min(all_secs) if all_secs else 0,
         "end_sec": max(all_secs) if all_secs else 0,
@@ -1985,7 +2351,7 @@ def build_html_report(report: Dict[str, Any], multiday: List[Dict[str, Any]]) ->
     cf_tr = report["targets"].get("cf_domestic")
     at_tr = report["targets"].get("at_domestic")
     dom_rows: List[str] = []
-    for label_dom, d_tr in (("كلودفلير المحلي (1.1.1.1)", cf_tr), ("موقع اتصالات الجزائر (www.at.dz)", at_tr)):
+    for label_dom, d_tr in (("كلودفلير المحلي (1.1.1.1)", cf_tr), ("موقع اتصالات الجزائر (www.at.dz — ثانوي متذبذب)", at_tr)):
         if d_tr is None:
             continue
         pk_l = d_tr.get("peak_loss_pct")
@@ -2026,11 +2392,31 @@ def build_html_report(report: Dict[str, Any], multiday: List[Dict[str, Any]]) ->
             )
         else:
             exit_note = "لم يُسجَّل انتقال خروج واضح ومستوفٍ لشروط التغطية على الخوادم الأوروبية."
+        worst_eu_tr = max(
+            eu_finals,
+            key=lambda t: (
+                float((t.get("worst_peak_hour") or {}).get("loss_pct") or 0.0),
+                float(t.get("peak_loss_pct") or 0.0),
+                float(t.get("peak_med_ms") or 0.0),
+            ),
+        )
+        worst_eu_wph = worst_eu_tr.get("worst_peak_hour")
+        if worst_eu_wph:
+            worst_ep_note = (
+                f' الأسوأ: <span dir="ltr" class="mono">{html_lib.escape(str(worst_eu_tr["id"]))}</span> '
+                f'(<span dir="ltr" class="mono">{worst_eu_wph["loss_pct"]:.1f}%</span> @ '
+                f'<span dir="ltr" class="mono">{html_lib.escape(str(worst_eu_wph["window_hms"]))}</span>).'
+            )
+        else:
+            worst_ep_note = (
+                f' الأسوأ: <span dir="ltr" class="mono">{html_lib.escape(str(worst_eu_tr["id"]))}</span> '
+                f'(<span dir="ltr" class="mono">{_fmt_pct(worst_eu_tr.get("peak_loss_pct"))}</span>).'
+            )
         l1_eu_body = (
             f"سجّلت الخوادم الأوروبية النهائية ({len(eu_finals)} وجهات) فقدانا بين "
             f'<span dir="ltr" class="mono">{min(pk_losses) if pk_losses else 0.0:.1f}%–{max_pk_loss:.1f}%</span> '
             f'في الذروة (<span dir="ltr" class="mono">19:00–23:00</span>) مقابل '
-            f'<span dir="ltr" class="mono">{max_op_loss:.2f}%</span> خارج الذروة. {exit_note}'
+            f'<span dir="ltr" class="mono">{max_op_loss:.2f}%</span> خارج الذروة.{worst_ep_note} {exit_note}'
         )
         l1_eu_stat = (
             f"Peak med {min(pk_meds):.0f}-{max(pk_meds):.0f} ms | Off {min(op_meds):.0f}-{max(op_meds):.0f} ms"
@@ -2041,6 +2427,51 @@ def build_html_report(report: Dict[str, Any], multiday: List[Dict[str, Any]]) ->
         l1_eu_badge = '<span class="l1-badge badge-warn">لا توجد عينات</span>'
         l1_eu_body = "لا توجد خوادم أوروبية نهائية مسجلة في هذه الجلسة."
         l1_eu_stat = "--"
+
+    # --- Layer 1: Per-Corridor & Per-Member Breakdown (Worst Member First — Never Hides Single Collapse) ---
+    corr_summary = report.get("corridor_summary") or []
+    corridor_section_html = ""
+    if corr_summary:
+        corr_cards: List[str] = []
+        for cs in corr_summary:
+            wl = float(cs.get("worst_headline_loss_pct") or 0.0)
+            c_badge_cls = "badge-ok" if wl < 2.0 else ("badge-warn" if wl < 5.0 else "badge-bad")
+            c_badge_txt = f"{wl:.1f}%"
+            single_note = ' <span class="sub">(هدف واحد)</span>' if int(cs.get("member_count") or 0) == 1 else ""
+            m_lines: List[str] = []
+            for mem in cs.get("members", []):
+                mw = mem.get("worst_peak_hour")
+                ml_pk = mem.get("peak_loss_pct")
+                ml_show = float(mw["loss_pct"]) if (mw and mw.get("loss_pct") is not None) else float(ml_pk or 0.0)
+                m_cls = "ok" if ml_show < 2.0 else ("warn" if ml_show < 5.0 else "bad")
+                w_txt = (
+                    f'W60 {mw["loss_pct"]:.1f}% ({html_lib.escape(str(mw["window_hms"]))})'
+                    if mw
+                    else f'Peak {_fmt_pct(ml_pk)}'
+                )
+                m_lines.append(
+                    f'<div class="corr-mem-row">'
+                    f'<span dir="ltr" class="mono">{html_lib.escape(str(mem["id"]))}</span>'
+                    f'<span dir="ltr" class="mono num {m_cls}">{w_txt} &bull; Pk {_fmt_pct(ml_pk)} / {_fmt_ms(mem.get("peak_med_ms"))}</span>'
+                    f"</div>"
+                )
+            corr_cards.append(
+                f'<div class="corr-card">'
+                f'<div class="l1-head">'
+                f'<span class="l1-title"><span dir="ltr" class="mono">{html_lib.escape(str(cs["code"]))}</span> {html_lib.escape(str(cs["label_ar"]))}{single_note}</span>'
+                f'<span dir="ltr" class="l1-badge {c_badge_cls} mono">max {c_badge_txt}</span>'
+                f"</div>"
+                f'<div class="sub" style="margin-bottom:6px">الأسوأ: <span dir="ltr" class="mono">{html_lib.escape(str(cs.get("worst_target_id") or "--"))}</span></div>'
+                f'<div class="corr-mem-list">{"".join(m_lines)}</div>'
+                f"</div>"
+            )
+        corridor_section_html = f"""
+  <div class="crumb-box">
+    <div style="font-weight:700;color:#fff;font-size:0.95rem;margin-bottom:4px">تفصيل الممرات الأوروبية حسب أسوأ خادم داخل كل ممر (لا يُخفى تدهور مسار أو وجهة واحدة بالمتوسط)</div>
+    <div class="sub" style="margin-bottom:10px">يُعرض كل ممر بأعلى فقدان بين أعضائه مع نتائج كل خادم منفردا (W60 = أسوأ ساعة منزلقة بين 18:00 و02:00، Pk = ذروة 19:00–23:00).</div>
+    <div class="corr-grid">{''.join(corr_cards)}</div>
+  </div>
+"""
 
     # --- Layer 1: Per-Destination, Time-Aware 4-Step Visual Route Breadcrumb ---
     route_snaps = report.get("route_snapshots") or []
@@ -2216,17 +2647,33 @@ def build_html_report(report: Dict[str, Any], multiday: List[Dict[str, Any]]) ->
         loss_cls = "ok" if tr["loss_pct"] == 0 else ("warn" if tr["loss_pct"] < 2.0 else "bad")
         pk_rtt_show = tr["peak_med_ms"] if tr.get("peak_med_ms") is not None else tr["peak_avg_ms"]
         op_rtt_show = tr["offpeak_med_ms"] if tr.get("offpeak_med_ms") is not None else tr["offpeak_avg_ms"]
+        wph = tr.get("worst_peak_hour")
+        if wph:
+            op_l_txt = f" (off {tr['offpeak_loss_pct']:.1f}%)" if tr.get("offpeak_loss_pct") is not None else ""
+            wph_cls = "ok" if wph["loss_pct"] < 1.0 else ("warn" if wph["loss_pct"] < 5.0 else "bad")
+            wph_html = (
+                f'<div dir="ltr" class="mono num {wph_cls}">{wph["loss_pct"]:.1f}%{html_lib.escape(op_l_txt)}</div>'
+                f'<div dir="ltr" class="mono sub num">{html_lib.escape(wph["window_hms"])} &bull; P95 {_fmt_ms(wph.get("p95_ms"))}</div>'
+            )
+        else:
+            wph_html = '<span class="muted">--</span>'
+        dead_badge = (
+            ' <span class="tr-badge badge-warn">هدف متوقف جزئيا</span>'
+            if tr.get("dead_intervals")
+            else ""
+        )
         summary_rows_html.append(
             f"""
             <tr>
               <td>
-                <div class="t-name"><span class="dot" style="background:{safe_color}"></span><span>{html_lib.escape(str(tr['label_ar']))}</span>{hop_badge}</div>
+                <div class="t-name"><span class="dot" style="background:{safe_color}"></span><span>{html_lib.escape(str(tr['label_ar']))}</span>{hop_badge}{dead_badge}</div>
                 <div dir="ltr" class="mono sub num">{html_lib.escape(str(tr['id']))} &bull; {html_lib.escape(str(tr['ip']))}</div>
               </td>
               <td dir="ltr" class="mono num">{tr['sent']:,}</td>
               <td dir="ltr" class="mono num">{_fmt_ms(tr['baseline_ms'])}</td>
               <td dir="ltr" class="mono num">{_fmt_ms(pk_rtt_show)} / {_fmt_pct(tr['peak_loss_pct'])}</td>
               <td dir="ltr" class="mono num">{_fmt_ms(op_rtt_show)} / {_fmt_pct(tr['offpeak_loss_pct'])}</td>
+              <td>{wph_html}</td>
               <td dir="ltr" class="mono num {loss_cls}">{tr['loss_pct']:.2f}% ({tr['lost']})</td>
               <td class="tr-cell">{_fmt_tr(pe, e_stat)}</td>
               <td class="tr-cell">{_fmt_tr(px, x_stat)}</td>
@@ -2243,6 +2690,48 @@ def build_html_report(report: Dict[str, Any], multiday: List[Dict[str, Any]]) ->
         if q.get("outage_gaps")
         else '<span class="ok">لا توجد انقطاعات</span>'
     )
+    wan_rec_evs = q.get("wan_reconnect_events", [])
+    wan_out_evs = q.get("wan_outage_events", [])
+    corr_out_evs = q.get("corridor_outages", [])
+    wan_rec_html = (
+        '<span dir="ltr" class="mono">'
+        + html_lib.escape(
+            ", ".join(
+                f"{e['start_hms']} ({int(e['duration_s'])}s, {'IP/route' if e.get('ip_or_route_changed') else 'same-IP'})"
+                for e in wan_rec_evs
+            )
+        )
+        + "</span>"
+        if wan_rec_evs
+        else '<span class="ok">0</span>'
+    )
+    wan_out_html = (
+        '<span dir="ltr" class="mono bad">'
+        + html_lib.escape(", ".join(f"{e['start_hms']} ({int(e['duration_s'])}s)" for e in wan_out_evs))
+        + "</span>"
+        if wan_out_evs
+        else '<span class="ok">0</span>'
+    )
+    corr_out_html = (
+        '<span dir="ltr" class="mono bad">'
+        + html_lib.escape(", ".join(f"{c['corridor']} @ {c['start_hms']} ({int(c['duration_s'])}s)" for c in corr_out_evs))
+        + "</span>"
+        if corr_out_evs
+        else '<span class="ok">0</span>'
+    )
+    eu_wph = report.get("eu_worst_peak_hour")
+    if eu_wph:
+        wt_part = (
+            f' &bull; worst: {html_lib.escape(str(eu_wph["worst_target_id"]))} {eu_wph["worst_target_loss_pct"]:.1f}%'
+            if eu_wph.get("worst_target_id") and eu_wph.get("worst_target_loss_pct") is not None
+            else ""
+        )
+        eu_wph_html = (
+            f'<span dir="ltr" class="mono num">avg {eu_wph["loss_pct"]:.1f}% @ {html_lib.escape(eu_wph["window_hms"])} '
+            f'(P95 {_fmt_ms(eu_wph.get("p95_ms"))}){wt_part}</span>'
+        )
+    else:
+        eu_wph_html = '<span class="sub">--</span>'
     route_chg_html = (
         '<div class="dq-shifts">'
         + "".join(
@@ -2275,6 +2764,10 @@ def build_html_report(report: Dict[str, Any], multiday: List[Dict[str, Any]]) ->
         <div class="dq-item"><span class="sub">المنطقة الزمنية المرجعية</span><span class="dq-val">{tz_val_html}</span></div>
         <div class="dq-item"><span class="sub">تحولات المسار والعنوان</span><span dir="ltr" class="mono num">TTL={_safe_int(q.get('ttl_shift_count'), 0)} &bull; Colo={_safe_int(q.get('colo_shift_count'), 0)} &bull; IP={_safe_int(q.get('ip_change_count'), 0)}</span></div>
         <div class="dq-item"><span class="sub">أخطاء راوتر بعيدة مقابل محلية</span><span dir="ltr" class="mono num">Remote ICMP={_safe_int(q.get('total_remote_icmp_errors'), 0)} &bull; Local OS={_safe_int(q.get('total_local_os_errors'), 0)} &bull; LAN Excl={report['excluded_local_secs']}s</span></div>
+        <div class="dq-item"><span class="sub">انقطاعات WAN قصيرة (حتى 45 ثانية — مستبعدة من الازدحام)</span>{wan_rec_html}</div>
+        <div class="dq-item"><span class="sub">انقطاعات WAN طويلة (&gt; 45 ثانية — فقدان توفر)</span>{wan_out_html}</div>
+        <div class="dq-item"><span class="sub">انقطاع ممر أوروبي كامل</span>{corr_out_html}</div>
+        <div class="dq-item"><span class="sub">أسوأ ساعة ذروة أوروبية (18:00–02:00)</span>{eu_wph_html}</div>
       </div>
       <div style="margin-top:10px;display:flex;flex-wrap:wrap;align-items:center;gap:8px">
         <span class="sub">تغيّرات المسار الموثقة بين لقطات التتبع:</span>
@@ -2623,6 +3116,28 @@ def build_html_report(report: Dict[str, Any], multiday: List[Dict[str, Any]]) ->
     border: 1px solid var(--border);
     border-radius: 12px;
   }}
+  .corr-grid {{
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 10px;
+  }}
+  .corr-card {{
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+  }}
+  .corr-mem-list {{ display: flex; flex-direction: column; gap: 4px; }}
+  .corr-mem-row {{
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.77rem;
+    padding: 3px 6px;
+    border-radius: 6px;
+    background: var(--bg);
+  }}
   .exit-grid {{ display: flex; flex-wrap: wrap; gap: 8px; }}
   .exit-item {{
     display: inline-flex;
@@ -2927,6 +3442,7 @@ def build_html_report(report: Dict[str, Any], multiday: List[Dict[str, Any]]) ->
       </div>
     </div>
 
+    {corridor_section_html}
     {breadcrumb_section_html}
     {exit_tl_html}
 
@@ -2954,7 +3470,7 @@ def build_html_report(report: Dict[str, Any], multiday: List[Dict[str, Any]]) ->
       </div>
       <div class="kpi">
         <div class="k">التحولات والفجوات المستبعدة</div>
-        <div dir="ltr" class="v mono num">{len(report['colo_shifts'])} colo &bull; {len(report['sleep_gaps'])} gap &bull; {report['excluded_local_secs']}s LAN</div>
+        <div dir="ltr" class="v mono num">{len(report['colo_shifts'])} colo &bull; {len(report['sleep_gaps'])} gap &bull; {report['excluded_local_secs']}s LAN &bull; {report.get('excluded_wan_reconnect_secs', 0)}s WAN</div>
       </div>
     </div>
   </header>
@@ -3016,6 +3532,7 @@ def build_html_report(report: Dict[str, Any], multiday: List[Dict[str, Any]]) ->
             <th>المرجع</th>
             <th>الذروة وسيط (19–23)</th>
             <th>خارج الذروة وسيط</th>
+            <th>أسوأ ساعة (18–02)</th>
             <th>فقدان الشبكة</th>
             <th>نطاق التحول — الدخول</th>
             <th>نطاق التحول — الخروج</th>
@@ -3678,12 +4195,17 @@ def build_compact_summary_json(report: Dict[str, Any]) -> Dict[str, Any]:
         targets_summary[tid] = {
             "ip": ip_out,
             "layer": tr["layer"],
+            "corridor": tr.get("corridor"),
             "is_router_hop": tr["is_router_hop"],
             "sent": tr["sent"],
             "timeouts": tr.get("timeouts", tr["lost"]),
             "remote_errors": tr.get("remote_errors", 0),
             "local_errors": tr["local_errors"],
             "excluded_local_samples": tr["excluded_local_samples"],
+            "excluded_wan_reconnect_samples": tr.get("excluded_wan_reconnect_samples", 0),
+            "excluded_wan_outage_samples": tr.get("excluded_wan_outage_samples", 0),
+            "excluded_dead_samples": tr.get("excluded_dead_samples", 0),
+            "dead_intervals": tr.get("dead_intervals", []),
             "loss_pct": tr["loss_pct"],
             "baseline_ms": tr["baseline_ms"],
             "med_ms": tr.get("med_ms"),
@@ -3696,6 +4218,7 @@ def build_compact_summary_json(report: Dict[str, Any]) -> Dict[str, Any]:
             "offpeak_med_ms": tr.get("offpeak_med_ms"),
             "offpeak_avg_ms": tr["offpeak_avg_ms"],
             "offpeak_loss_pct": tr["offpeak_loss_pct"],
+            "worst_peak_hour": tr.get("worst_peak_hour"),
             "segment_count": tr.get("segment_count", 1),
             "entry_status": tr["transitions"].get("entry_status", "NONE"),
             "exit_status": tr["transitions"].get("exit_status", "NONE"),
@@ -3703,7 +4226,7 @@ def build_compact_summary_json(report: Dict[str, Any]) -> Dict[str, Any]:
             "primary_exit": tr["transitions"].get("primary_exit"),
         }
     return {
-        "schema_version": "1.3",
+        "schema_version": "1.4",
         "timezone": "UTC+01:00",
         "session_date": report["session_date"],
         "participant": report.get("participant", {}),
@@ -3714,6 +4237,11 @@ def build_compact_summary_json(report: Dict[str, Any]) -> Dict[str, Any]:
         "colos_seen": report.get("colos_seen", []),
         "evening_coverage_pct": report.get("evening_coverage_pct", 0.0),
         "excluded_local_secs": report.get("excluded_local_secs", 0),
+        "excluded_wan_reconnect_secs": report.get("excluded_wan_reconnect_secs", 0),
+        "wan_outage_secs": report.get("wan_outage_secs", 0),
+        "eu_worst_peak_hour": report.get("eu_worst_peak_hour"),
+        "corridor_summary": report.get("corridor_summary", []),
+        "corridor_outages": report.get("corridor_outages", []),
         "sleep_gap_count": len(report.get("sleep_gaps", [])),
         "span_hms": [session_sec_to_hms(report["start_sec"]), session_sec_to_hms(report["end_sec"])],
         "colo_shift_count": len(report.get("colo_shifts", [])),
@@ -3916,6 +4444,12 @@ def _sanitize_meta_record(
         out["wall_delta_s"] = _safe_float(ev.get("wall_delta_s"), 0.0)
         out["mono_delta_s"] = _safe_float(ev.get("mono_delta_s"), 0.0)
         out["drift_s"] = _safe_float(ev.get("drift_s"), 0.0)
+    elif etype == "wan_blackout":
+        out["kind"] = str(ev.get("kind", ""))
+        out["duration_s"] = _safe_int(ev.get("duration_s"), 0)
+        out["home_ont_ok"] = bool(ev.get("home_ont_ok", True))
+        if ev.get("home_ont_ok_ratio") is not None:
+            out["home_ont_ok_ratio"] = _safe_float(ev.get("home_ont_ok_ratio"), 1.0)
     return out
 
 

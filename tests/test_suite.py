@@ -24,7 +24,9 @@ if str(APP_DIR) not in sys.path:
 
 import analyze_logs as al  # noqa: E402
 import icmp_win32  # noqa: E402
+import peak_alert as pa  # noqa: E402
 import ping_monitor as pm  # noqa: E402
+import wan_events as we  # noqa: E402
 
 ALGERIA_TZ = timezone(timedelta(hours=1))
 
@@ -828,6 +830,419 @@ class TestTimestampsPrivacyAndReliability(unittest.TestCase):
             if tr is not None:
                 fp += 1
         self.assertLessEqual(fp / n_trials, 0.15, f"AR(1) phi=0.97 FP rate too high: {fp}/{n_trials}")
+
+
+class TestV12WanGuardDeadTargetRouteQualityAndWorstHour(unittest.TestCase):
+    """v1.2.0 regression & adversarial suite covering peer-review must-fix & should-fix specs."""
+
+    def test_home_ont_down_is_not_wan_event(self) -> None:
+        """If home_ont fails alongside WAN targets (cable pull / Wi-Fi drop), classify as local outage, NOT WAN."""
+        wan_ids = ["cf_domestic", "at_domestic", "eu_madrid", "eu_frankfurt", "eu_amsterdam", "cs2_paris"]
+        per_target = {t: {s: True for s in range(100, 200)} for t in wan_ids}
+        home_ont = {s: True for s in range(100, 200)}
+        for s in range(140, 152):  # 12s local cable pull: both home_ont and WAN fail
+            home_ont[s] = False
+            for t in wan_ids:
+                per_target[t][s] = False
+
+        res = we.detect_wan_blackouts(per_target, wan_ids, home_ont_sec_ok=home_ont)
+        self.assertEqual(len(res["reconnect_events"]), 0)
+        self.assertEqual(len(res["outage_events"]), 0)
+        self.assertEqual(len(res["local_outage_events"]), 1)
+        self.assertEqual(res["local_outage_events"][0]["duration_s"], 12)
+
+    def test_wan_reconnect_cap_outage_merge_straggler_and_peak_immunity(self) -> None:
+        """12s blackout -> WAN_RECONNECT (duration_s=12, straggler masked); 60s -> WAN_OUTAGE; flaps merged; 25% peak -> 0."""
+        wan_ids = ["cf_domestic", "at_domestic", "eu_madrid", "eu_frankfurt", "eu_amsterdam", "cs2_paris"]
+        per_target = {t: {s: True for s in range(0, 1200)} for t in wan_ids}
+        home_ont = {s: True for s in range(0, 1200)}
+
+        # Event 1: 12s WAN reconnect (100..111) + 2s recovery straggler on eu_frankfurt (112..113)
+        for s in range(100, 112):
+            for t in wan_ids:
+                per_target[t][s] = False
+        per_target["eu_frankfurt"][112] = False
+        per_target["eu_frankfurt"][113] = False
+
+        # Event 2: two redial flaps separated by 3s gap (300..304 and 308..313) -> must merge into 1 event (duration 14s)
+        for s in list(range(300, 305)) + list(range(308, 314)):
+            for t in wan_ids:
+                per_target[t][s] = False
+
+        # Event 3: 60s real ISP outage (500..559) -> must be WAN_OUTAGE (> 45s cap), NEVER hidden as reconnect
+        for s in range(500, 560):
+            for t in wan_ids:
+                per_target[t][s] = False
+
+        # Heavy peak loss (25% random independent loss across 700..1199) -> must produce 0 false blackouts
+        rng = random.Random(1234)
+        for s in range(700, 1200):
+            for t in wan_ids:
+                if rng.random() < 0.25:
+                    per_target[t][s] = False
+
+        res = we.detect_wan_blackouts(per_target, wan_ids, home_ont_sec_ok=home_ont, route_or_ip_change_secs=[115])
+        self.assertEqual(len(res["reconnect_events"]), 2, f"Expected 2 reconnects, got {res['reconnect_events']}")
+        self.assertEqual(res["reconnect_events"][0]["duration_s"], 12)  # excludes straggler extension
+        self.assertTrue(res["reconnect_events"][0]["ip_or_route_changed"])
+        self.assertEqual(res["reconnect_events"][1]["duration_s"], 14)  # merged 300..313
+        # Verify per-target recovery extension masked eu_frankfurt's 2s stragglers (112, 113) + 1s pre-onset (99)
+        fra_masked = res["per_target_reconnect_secs"]["eu_frankfurt"]
+        self.assertIn(99, fra_masked)
+        self.assertIn(112, fra_masked)
+        self.assertIn(113, fra_masked)
+        self.assertNotIn(114, fra_masked)
+
+        self.assertEqual(len(res["outage_events"]), 1)
+        self.assertEqual(res["outage_events"][0]["kind"], "WAN_OUTAGE")
+        self.assertEqual(res["outage_events"][0]["duration_s"], 60)
+
+    def test_host_stall_is_not_wan_blackout(self) -> None:
+        """A blackout overlapping an OS/CPU host stall (mono_s gap > 1.5s across >=3 targets) is excluded from WAN."""
+        wan_ids = ["cf_domestic", "at_domestic", "eu_madrid", "eu_frankfurt", "eu_amsterdam"]
+        per_target = {t: {s: True for s in range(100, 200)} for t in wan_ids}
+        home_ont = {s: True for s in range(100, 200)}
+        per_target_mono = {}
+        for t in wan_ids:
+            secs = list(range(100, 200))
+            monos = []
+            acc = 1000.0
+            for s in secs:
+                if s == 150:
+                    acc += 4.2  # 4.2s OS scheduler stall
+                else:
+                    acc += 1.0
+                monos.append(acc)
+            per_target_mono[t] = (secs, monos)
+        for s in range(149, 155):
+            for t in wan_ids:
+                per_target[t][s] = False
+
+        stall_secs = we.detect_host_stalls(per_target_mono)
+        self.assertIn(150, stall_secs)
+        res = we.detect_wan_blackouts(per_target, wan_ids, home_ont_sec_ok=home_ont, host_stall_secs=stall_secs)
+        self.assertEqual(len(res["reconnect_events"]), 0)
+        self.assertEqual(len(res["outage_events"]), 0)
+        self.assertEqual(len(res["host_stall_events"]), 1)
+
+    def test_dead_target_with_live_siblings_vs_whole_corridor_outage(self) -> None:
+        """Single dead target with live sibling is excluded only on dead interval; whole corridor down is NOT laundered."""
+        eu_ids = [
+            "eu_madrid", "cs2_madrid", "eu_ovh_france", "cs2_paris",
+            "eu_frankfurt", "eu_hetzner_de", "eu_amsterdam", "cs2_amsterdam", "cs2_london",
+        ]
+        per_target = {t: {s: True for s in range(0, 2400)} for t in eu_ids}
+
+        # Case A: cs2_paris alone dies for 700s (100..799) while sibling eu_ovh_france stays alive
+        for s in range(100, 800):
+            per_target["cs2_paris"][s] = False
+
+        # Case B: BOTH Amsterdam targets die for 700s (1200..1899) -> whole nl_amsterdam corridor outage!
+        for s in range(1200, 1900):
+            per_target["eu_amsterdam"][s] = False
+            per_target["cs2_amsterdam"][s] = False
+
+        dead_ivs, corr_outages = we.detect_dead_target_intervals(per_target, eu_ids)
+        # cs2_paris excluded ONLY on [100, 799] (keeps 0..99 and 800..2399 valid!)
+        self.assertIn("cs2_paris", dead_ivs)
+        self.assertEqual(dead_ivs["cs2_paris"], [(100, 799)])
+        # Whole nl_amsterdam corridor MUST NOT be excluded as dead, and MUST emit CORRIDOR_UNREACHABLE
+        self.assertNotIn("eu_amsterdam", dead_ivs)
+        self.assertNotIn("cs2_amsterdam", dead_ivs)
+        self.assertEqual(len(corr_outages), 1)
+        self.assertEqual(corr_outages[0]["corridor"], "nl_amsterdam")
+        self.assertEqual(corr_outages[0]["targets"], ["cs2_amsterdam", "eu_amsterdam"])
+
+    def test_live_ring_buffer_mask_min20_and_peak_alert_pppoe_immunity(self) -> None:
+        """TargetState ring buffer masks cleanly (min-20 guard, never negative); PeakDetector ignores PPPoE reconnects."""
+        ts = pm.TargetState("eu_frankfurt", "EU Frankfurt", "108.61.210.117", "eu_final", False)
+        for s in range(1000, 1060):
+            if 1010 <= s < 1052:  # 42s masked blackout -> only 18 valid seconds remain (< 20)
+                pr = icmp_win32.PingResult(status="TIMEOUT", rtt_ms=None, ttl=None, reply_ip=None)
+            else:
+                pr = icmp_win32.PingResult(status="OK", rtt_ms=45.0, ttl=52, reply_ip="108.61.210.117")
+            ts.record(f"2026-12-19 01:50:{s - 1000:02d}.000", pr, epoch_s=float(s))
+        masked = set(range(1010, 1052))
+        snap_masked = ts.snapshot(masked_secs=masked)
+        self.assertIsNone(snap_masked["w_loss_pct"])  # < 20 valid secs -> "--"
+        self.assertEqual(snap_masked["w_valid"], 18)
+        self.assertEqual(snap_masked["total_loss_pct"], 0.0)  # all 42 timeouts masked in clean TOT
+        self.assertAlmostEqual(snap_masked["raw_total_loss_pct"], 70.0, places=1)  # raw untouched!
+        self.assertGreaterEqual(snap_masked["timeouts"], 0)
+
+        # AdaptivePeakDetector: 2 back-to-back 15s all-WAN blackouts must produce ZERO PEAK_START events
+        wan_ids = ["cf_domestic", "at_domestic", "eu_madrid", "eu_frankfurt", "eu_amsterdam", "cs2_paris"]
+        eu_ids = ["eu_madrid", "eu_frankfurt", "eu_amsterdam", "cs2_paris"]
+        tracker = we.LiveWanTracker(wan_ids, eu_ids)
+        det = pa.AdaptivePeakDetector(eu_targets=eu_ids)
+        det.attach_wan_tracker(tracker)
+        t0 = float(_make_epoch_ms(19, 1, 50, 0) // 1000)
+        events = []
+        for i in range(600):
+            ts_s = t0 + i
+            in_blackout = (120 <= i < 135) or (260 <= i < 275)
+            tracker.ingest("home_ont", ts_s, True)
+            det.ingest("home_ont", ts_s, "OK", 0.5)
+            for tid in wan_ids:
+                ok = not in_blackout
+                tracker.ingest(tid, ts_s, ok)
+                st = "OK" if ok else "TIMEOUT"
+                rtt = 45.0 if ok else None
+                det.ingest(tid, ts_s, st, rtt)
+            ev = det.evaluate(ts_s)
+            if ev is not None:
+                events.append(ev)
+        peak_starts = [e for e in events if e.get("event") == "PEAK_START"]
+        self.assertEqual(len(peak_starts), 0, f"PPPoE reconnects caused false PEAK_START: {peak_starts}")
+
+    def test_at_domestic_alone_cannot_flip_blackout_or_intl_outage(self) -> None:
+        """Unreliable at_domestic dropping alone must NEVER flip all-WAN blackout or suppress INTL_OUTAGE (batch & live)."""
+        wan_ids = ["cf_domestic", "at_domestic", "eu_madrid", "eu_frankfurt", "eu_amsterdam", "cs2_paris"]
+        eu_ids = ["eu_madrid", "eu_frankfurt", "eu_amsterdam", "cs2_paris"]
+
+        # Scenario 1: at_domestic 100% down while cf_domestic & EU are OK -> ZERO blackouts, ZERO INTL_OUTAGE
+        sec_ok_1 = {tid: {s: (tid != "at_domestic") for s in range(100, 140)} for tid in wan_ids}
+        ont_1 = {s: True for s in range(100, 140)}
+        res_1 = we.detect_wan_blackouts(sec_ok_1, wan_ids, home_ont_sec_ok=ont_1)
+        self.assertEqual(len(res_1["events"]), 0)
+        self.assertEqual(len(res_1["intl_outage_events"]), 0)
+
+        # Scenario 2: Real INTL_OUTAGE (all EU 100% down for 15s, cf_domestic OK, at_domestic ALSO down) -> MUST detect INTL_OUTAGE!
+        sec_ok_2 = {}
+        for tid in wan_ids:
+            sec_ok_2[tid] = {s: (tid == "cf_domestic") for s in range(200, 215)}
+        ont_2 = {s: True for s in range(200, 215)}
+        res_2 = we.detect_wan_blackouts(sec_ok_2, wan_ids, home_ont_sec_ok=ont_2)
+        self.assertEqual(len(res_2["events"]), 0)
+        self.assertEqual(len(res_2["intl_outage_events"]), 1)
+
+        # Verify identical immunity in LiveWanTracker
+        tracker = we.LiveWanTracker(wan_ids, eu_ids)
+        for s in range(200, 215):
+            tracker.ingest("home_ont", float(s), True)
+            for tid in wan_ids:
+                tracker.ingest(tid, float(s), tid == "cf_domestic")
+        snap = tracker.status_snapshot()
+        self.assertEqual(snap["active_state"], "INTL_OUTAGE")
+        self.assertTrue(snap["intl_outage_active"])
+
+    def test_sliding_worst_peak_hour_midnight_crossover_and_v12_config(self) -> None:
+        """Sliding 60-min worst hour catches 23:30-00:30 midnight crossover, untrimmed aggregate + corridor summary flag single-endpoint collapse, and v1.2 config is valid."""
+        # Build clean samples from 18:00 (21600s) to 02:00 (50400s):
+        # 20:00-21:00 has 4% loss, 90ms RTT; 23:30-00:30 (41400..45000s) has 15% loss, 55ms RTT -> must pick 23:30-00:30!
+        secs = list(range(21600, 50400))
+        rtts = []
+        for s in secs:
+            if 41400 <= s < 45000:
+                rtts.append(al.RTT_TIMEOUT if (s % 20 < 3) else 550)  # 15% loss, 55ms
+            elif 28800 <= s < 32400:
+                rtts.append(al.RTT_TIMEOUT if (s % 25 == 0) else 900)  # 4% loss, 90ms
+            else:
+                rtts.append(450)
+        wh = al.compute_sliding_worst_hour(secs, rtts)
+        self.assertIsNotNone(wh)
+        self.assertEqual(wh["window_hms"], "23:30–00:30")
+        self.assertAlmostEqual(wh["loss_pct"], 15.0, places=1)
+
+        # Dec-24-like intra-city collapse: 3 clean targets (0% loss) + cs2_frankfurt (12% loss, 105ms) in same DE corridor!
+        # Untrimmed aggregate MUST include cs2_frankfurt (mean = 3.0%, NOT trimmed to 0.0%), and DE corridor summary MUST surface cs2_frankfurt as worst!
+        def _mk_tr(tid: str, corr: str, loss_pct: float, rtt_ms: float) -> dict:
+            buckets = [{"sec": 28800 + m * 60, "sent": 60, "loss_pct": loss_pct, "p95": rtt_ms, "med": rtt_ms} for m in range(60)]
+            return {
+                "id": tid,
+                "label_ar": tid,
+                "layer": "eu_final",
+                "corridor": corr,
+                "loss_pct": loss_pct,
+                "peak_loss_pct": loss_pct,
+                "peak_med_ms": rtt_ms,
+                "offpeak_loss_pct": 0.0,
+                "offpeak_med_ms": 40.0,
+                "worst_peak_hour": {"loss_pct": loss_pct, "window_hms": "20:00–21:00", "p95_ms": rtt_ms},
+                "buckets": buckets,
+            }
+
+        trs = {
+            "eu_ovh_france": _mk_tr("eu_ovh_france", "fr_paris", 0.0, 45.0),
+            "eu_frankfurt": _mk_tr("eu_frankfurt", "de_frankfurt", 0.0, 68.0),
+            "eu_hetzner_de": _mk_tr("eu_hetzner_de", "de_frankfurt", 0.0, 72.0),
+            "cs2_frankfurt": _mk_tr("cs2_frankfurt", "de_frankfurt", 12.0, 105.0),
+        }
+        agg = al.compute_aggregate_eu_worst_hour(trs)
+        self.assertIsNotNone(agg)
+        self.assertAlmostEqual(agg["loss_pct"], 3.0, places=2)  # untrimmed (0+0+0+12)/4 = 3.0%!
+        self.assertEqual(agg["worst_target_id"], "cs2_frankfurt")
+        self.assertAlmostEqual(agg["worst_target_loss_pct"], 12.0, places=1)
+
+        csum = al.compute_corridor_summary(trs)
+        by_code = {c["code"]: c for c in csum}
+        self.assertEqual(by_code["DE"]["worst_target_id"], "cs2_frankfurt")
+        self.assertAlmostEqual(by_code["DE"]["worst_headline_loss_pct"], 12.0, places=1)
+        self.assertEqual([m["id"] for m in by_code["DE"]["members"]][0], "cs2_frankfurt")
+
+        # Verify v1.2.0 config.json target matrix & corridors
+        cfg = al.load_config(APP_DIR / "config.json")
+        self.assertEqual(cfg.get("version"), "1.2.0")
+        enabled = [t for t in cfg["targets"] if t.get("enabled", True)]
+        self.assertEqual(len(enabled), 14)
+        by_id = {t["id"]: t for t in cfg["targets"]}
+        self.assertTrue(by_id["cs2_paris"]["enabled"])
+        self.assertEqual(by_id["cs2_paris"]["corridor"], "fr_paris")
+        self.assertTrue(by_id["cs2_amsterdam"]["enabled"])
+        self.assertEqual(by_id["cs2_amsterdam"]["corridor"], "nl_amsterdam")
+        self.assertFalse(by_id["eu_orange_riot"]["enabled"])
+        self.assertTrue(by_id["eu_ovh_france"]["enabled"])
+
+    def test_descriptive_live_corridor_strip_worst_member_and_zero_learner(self) -> None:
+        """Pure descriptive 60s corridor strip picks worst member per corridor (no baseline/verdict), flags DOWN, zero HTML/JSON leak."""
+        cmap = dict(we.DEFAULT_CORRIDOR_MAP)
+        t_es1 = pm.TargetState("eu_madrid", "Madrid", "208.76.222.30", "eu_final", False)
+        t_fr1 = pm.TargetState("eu_ovh_france", "OVH FR", "141.95.207.211", "eu_final", False)
+        t_de1 = pm.TargetState("eu_frankfurt", "Vultr DE", "108.61.210.117", "eu_final", False)
+        t_de2 = pm.TargetState("cs2_frankfurt", "CS2 DE", "155.133.226.68", "eu_final", False)
+        t_nl1 = pm.TargetState("eu_amsterdam", "AMS NL", "108.61.198.102", "eu_final", False)
+        t_uk1 = pm.TargetState("cs2_london", "CS2 UK", "162.254.196.66", "eu_final", False)
+
+        # Feed 25 samples: ES clean (38ms, 0%), FR warn (45ms, 4%), DE split (eu_frankfurt 0% / 68ms vs cs2_frankfurt 16% / 105ms!), UK clean (60ms, 0%)
+        for s in range(25):
+            ep = 2000.0 + s
+            t_es1.record("2026-12-24 22:00:00.000", icmp_win32.PingResult("OK", 38.0, 52, "208.76.222.30"), epoch_s=ep)
+            t_fr1.record(
+                "2026-12-24 22:00:00.000",
+                icmp_win32.PingResult("TIMEOUT", None, None, None) if s == 0 else icmp_win32.PingResult("OK", 45.0, 52, "141.95.207.211"),
+                epoch_s=ep,
+            )
+            t_de1.record("2026-12-24 22:00:00.000", icmp_win32.PingResult("OK", 68.0, 52, "108.61.210.117"), epoch_s=ep)
+            t_de2.record(
+                "2026-12-24 22:00:00.000",
+                icmp_win32.PingResult("TIMEOUT", None, None, None) if s < 4 else icmp_win32.PingResult("OK", 105.0, 52, "155.133.226.68"),
+                epoch_s=ep,
+            )
+            t_nl1.record("2026-12-24 22:00:00.000", icmp_win32.PingResult("TIMEOUT", None, None, None), epoch_s=ep)
+            t_uk1.record("2026-12-24 22:00:00.000", icmp_win32.PingResult("OK", 60.0, 52, "162.254.196.66"), epoch_s=ep)
+
+        items = pm.compute_live_corridor_strip(
+            [t_es1, t_fr1, t_de1, t_de2, t_nl1, t_uk1],
+            cmap,
+            unreachable_corridors=["nl_amsterdam"],
+        )
+        self.assertEqual([i["code"] for i in items], ["ES", "FR", "DE", "NL", "UK"])
+        by_code = {i["code"]: i for i in items}
+        self.assertEqual(by_code["ES"]["status"], "OK")
+        self.assertEqual(by_code["FR"]["status"], "WARN")
+        self.assertEqual(by_code["DE"]["status"], "BAD")
+        self.assertEqual(by_code["DE"]["worst_target_id"], "cs2_frankfurt")
+        self.assertAlmostEqual(by_code["DE"]["loss_pct"], 16.0, places=1)
+        self.assertEqual(by_code["NL"]["status"], "DOWN")
+        self.assertEqual(by_code["UK"]["status"], "OK")
+
+        plain_strip = pm.format_corridor_strip(items, use_ansi=False)
+        self.assertIn("ES 38ms", plain_strip)
+        self.assertIn("DE 105ms 16% (cs2_frankfurt)", plain_strip)
+        self.assertIn("NL DOWN!", plain_strip)
+        ansi_strip = pm.format_corridor_strip(items, use_ansi=True)
+        self.assertIn("\x1b[1m\x1b[31mDE 105ms 16% (cs2_frankfurt)\x1b[0m", ansi_strip)
+        self.assertIn("\x1b[32mES 38ms\x1b[0m", ansi_strip)
+
+    def test_auto_clear_window_60_and_manual_r_reset_display_counters(self) -> None:
+        """clear_window_60 drops old-IP 60s ghosting while keeping TOT; reset_display_counters zeros display but preserves session totals."""
+        ts = pm.TargetState("eu_frankfurt", "EU Frankfurt", "108.61.210.117", "eu_final", False)
+        # Old IP: 20 bad probes (115ms + 4 timeouts = 20% loss)
+        for s in range(1000, 1020):
+            if s < 1004:
+                pr = icmp_win32.PingResult(status="TIMEOUT", rtt_ms=None, ttl=None, reply_ip=None)
+            else:
+                pr = icmp_win32.PingResult(status="OK", rtt_ms=115.0, ttl=52, reply_ip="108.61.210.117")
+            ts.record(f"2026-12-20 22:00:{s - 1000:02d}.000", pr, epoch_s=float(s))
+
+        # 1) Auto-clear on WAN recovery / IP change: clears window_60 ONLY, keeps TOT untouched!
+        ts.clear_window_60()
+        for s in range(1030, 1035):  # 5 clean new-IP probes at 45ms
+            pr = icmp_win32.PingResult(status="OK", rtt_ms=45.0, ttl=53, reply_ip="108.61.210.117")
+            ts.record(f"2026-12-20 22:00:{s - 1000:02d}.000", pr, epoch_s=float(s))
+
+        # Even with old masked blackout secs (1020..1028), fresh unmasked 60s window shows pure 45ms / 0.0% immediately!
+        snap_auto = ts.snapshot(masked_secs=set(range(1020, 1028)))
+        self.assertAlmostEqual(snap_auto["w_avg"], 45.0, places=1)
+        self.assertAlmostEqual(snap_auto["w_max"], 45.0, places=1)
+        self.assertEqual(snap_auto["w_loss_pct"], 0.0)
+        # Session TOT still reflects all 25 probes (4 timeouts / 25 = 16%)
+        self.assertEqual(snap_auto["sent"], 25)
+        self.assertAlmostEqual(snap_auto["total_loss_pct"], 16.0, places=1)
+
+        # 2) Manual [R] Reset View: zeros live display counters while keeping raw TargetState.sent/timeouts intact!
+        ts.reset_display_counters(now_s=1035.0)
+        snap_zero = ts.snapshot(masked_secs=set(range(1020, 1028)))
+        self.assertEqual(snap_zero["sent"], 0)
+        self.assertEqual(snap_zero["timeouts"], 0)
+        self.assertEqual(snap_zero["total_loss_pct"], 0.0)
+        self.assertIsNone(snap_zero["w_avg"])
+        # True cumulative counters remain untouched for session_end metadata!
+        self.assertEqual(ts.sent, 25)
+        self.assertEqual(ts.timeouts, 4)
+
+        # Feed 2 new clean probes after [R] -> display shows 2 sent / 0.0% TOT, true total is 27
+        for s in range(1036, 1038):
+            pr = icmp_win32.PingResult(status="OK", rtt_ms=44.0, ttl=53, reply_ip="108.61.210.117")
+            ts.record(f"2026-12-20 22:00:{s - 1000:02d}.000", pr, epoch_s=float(s))
+        snap_post_r = ts.snapshot(masked_secs=set(range(1020, 1028)))
+        self.assertEqual(snap_post_r["sent"], 2)
+        self.assertEqual(snap_post_r["total_loss_pct"], 0.0)
+        self.assertAlmostEqual(snap_post_r["w_avg"], 44.0, places=1)
+        self.assertEqual(ts.sent, 27)
+
+        # 3) Verify Option 3 dashboard rendering: pre-[R] shows TOT LOSS & no View Reset bar; post-[R] shows View Reset bar & VIEW LOSS!
+        with tempfile.TemporaryDirectory() as td:
+            csv_w = pm.DailyCsvWriter(Path(td))
+            try:
+                buf_pre = io.StringIO()
+                with mock.patch("sys.stdout", buf_pre):
+                    pm.render_dashboard(
+                        start_mono=100.0,
+                        participant={"wilaya": "06-Bejaia", "speed_tier": "600M", "ftth_plan": "Idoom Fibre", "connection_type": "Ethernet"},
+                        anti_sleep_active=True,
+                        states=[ts],
+                        csv_writer=csv_w,
+                        cf_state={"ip": "197.114.x.x", "colo": "ALG", "loc": "DZ", "updated": "23:25:18"},
+                        cf_lock=threading.Lock(),
+                        route_state={},
+                        route_lock=threading.Lock(),
+                        alerts=collections.deque(),
+                        alerts_lock=threading.Lock(),
+                        use_ansi=False,
+                        lang="en",
+                    )
+                out_pre = buf_pre.getvalue()
+                self.assertIn("TOT LOSS", out_pre)
+                self.assertNotIn("VIEW LOSS", out_pre)
+                self.assertNotIn("View Reset:", out_pre)
+
+                buf_post = io.StringIO()
+                with mock.patch("sys.stdout", buf_post), mock.patch("ping_monitor.time.monotonic", return_value=2061.0):
+                    pm.render_dashboard(
+                        start_mono=238.0,  # 00:30:23 session uptime
+                        participant={"wilaya": "06-Bejaia", "speed_tier": "600M", "ftth_plan": "Idoom Fibre", "connection_type": "Ethernet"},
+                        anti_sleep_active=True,
+                        states=[ts],
+                        csv_writer=csv_w,
+                        cf_state={"ip": "197.114.x.x", "colo": "ALG", "loc": "DZ", "updated": "23:25:18"},
+                        cf_lock=threading.Lock(),
+                        route_state={},
+                        route_lock=threading.Lock(),
+                        alerts=collections.deque(),
+                        alerts_lock=threading.Lock(),
+                        use_ansi=False,
+                        lang="en",
+                        view_reset_mono=2000.0,  # 00:01:01 since [R]
+                        view_reset_hms="23:25:16",
+                    )
+                out_post = buf_post.getvalue()
+                self.assertIn("Uptime: 00:30:23", out_post)
+                self.assertIn("View Reset: 00:01:01 (since 23:25:16 via [R] — CSV log holds full session)", out_post)
+                self.assertIn("VIEW LOSS", out_post)
+                self.assertNotIn("TOT LOSS", out_post)
+            finally:
+                csv_w.close()
 
 
 if __name__ == "__main__":

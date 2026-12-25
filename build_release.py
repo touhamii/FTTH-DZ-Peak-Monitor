@@ -34,6 +34,7 @@ FIXED_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
 APP_FILES = [
     ("app/config.json", "app/config.json"),
     ("app/icmp_win32.py", "app/icmp_win32.py"),
+    ("app/wan_events.py", "app/wan_events.py"),
     ("app/peak_alert.py", "app/peak_alert.py"),
     ("app/update_check.py", "app/update_check.py"),
     ("app/ping_monitor.py", "app/ping_monitor.py"),

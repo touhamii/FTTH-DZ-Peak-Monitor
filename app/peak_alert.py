@@ -26,7 +26,26 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Deque, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Deque, Dict, Iterable, List, Optional, Set, Tuple
+
+try:
+    import wan_events as _wan_events_mod
+except Exception:
+    _wan_events_mod = None
+
+_LOSS_STATUSES = frozenset({
+    "TIMEOUT",
+    "NET_UNREACH",
+    "HOST_UNREACH",
+    "PROT_UNREACH",
+    "PORT_UNREACH",
+    "PACKET_TOO_BIG",
+    "TTL_EXPIRED",
+    "TTL_EXPIRED_REASSEM",
+    "PARAM_PROBLEM",
+    "SOURCE_QUENCH",
+    "BAD_DEST",
+})
 
 LEGACY_TARGET_MAP: Dict[str, str] = {
     "eu_mad_spain": "eu_madrid",
@@ -41,7 +60,9 @@ DEFAULT_EU_TARGETS: Tuple[str, ...] = (
     "eu_amsterdam",
     "eu_hetzner_de",
     "cs2_madrid",
+    "cs2_paris",
     "cs2_frankfurt",
+    "cs2_amsterdam",
     "cs2_london",
 )
 
@@ -216,11 +237,22 @@ class AdaptivePeakDetector:
         self.exit_streak_start: Optional[float] = None
         self.partial_streak_start: Optional[float] = None
         self.last_eval_epoch: float = 0.0
+        self._wan_tracker: Any = None
+        self._dead_targets: Set[str] = set()
         self.last_snapshot: Dict[str, Any] = {
             "state": "INIT",
             "calibrated": 0,
             "learning_remaining_s": self.window_s,
+            "wan_state": "OK",
         }
+
+    def attach_wan_tracker(self, tracker: Any) -> None:
+        with self._lock:
+            self._wan_tracker = tracker
+
+    def set_dead_targets(self, dead_targets: Iterable[str]) -> None:
+        with self._lock:
+            self._dead_targets = set(dead_targets)
 
     def seed_from_logs(self, logs_dir: Path, max_files: int = 2, max_bytes_per_file: int = 4 * 1024 * 1024) -> int:
         """Seed per-target clean off-peak baselines (P10 of clean minutes) from recent CSV logs."""
@@ -300,15 +332,16 @@ class AdaptivePeakDetector:
 
     def ingest(self, epoch_s: float, target_id: str, status: str, rtt_ms: Optional[float]) -> None:
         tid = LEGACY_TARGET_MAP.get(target_id, target_id)
-        if tid not in self.eu_targets and tid != "home_ont":
+        if tid not in self.eu_targets and tid not in ("home_ont", "cf_domestic", "at_domestic"):
             return
-        if status not in ("OK", "TIMEOUT"):
+        if status != "OK" and status not in _LOSS_STATUSES:
             return
+        norm_status = "OK" if status == "OK" else "TIMEOUT"
         with self._lock:
             if tid in self.eu_targets and self.first_ingest_epoch is None:
                 self.first_ingest_epoch = epoch_s
             dq = self.samples[tid]
-            dq.append((epoch_s, status, rtt_ms))
+            dq.append((epoch_s, norm_status, rtt_ms))
             cutoff = epoch_s - self.window_s
             while dq and dq[0][0] < cutoff:
                 dq.popleft()
@@ -327,7 +360,7 @@ class AdaptivePeakDetector:
             self.last_eval_epoch = now_s
             self._prune_unlocked(now_s)
 
-            # 1. LAN Sanity Guard (home_ont)
+            # 1. LAN Sanity Guard (home_ont) + Shared WAN Blackout/Outage & Dead-Target Guard
             ont_dq = self.samples.get("home_ont")
             ont_loss = 0.0
             if ont_dq and len(ont_dq) >= 10:
@@ -335,7 +368,60 @@ class AdaptivePeakDetector:
                 ont_loss = 100.0 * ont_to / len(ont_dq)
             lan_clean = ont_loss < 3.0
 
-            # 2. Evaluate active EU final hosts
+            wan_state = "OK"
+            masked_by_tid: Dict[str, Set[int]] = {}
+            dead_targets: Set[str] = set(self._dead_targets)
+            if self._wan_tracker is not None:
+                try:
+                    ws = self._wan_tracker.status_snapshot()
+                    wan_state = str(ws.get("active_state", "OK"))
+                    dead_targets |= set(ws.get("dead_targets", ()))
+                    for tid in self.eu_targets:
+                        masked_by_tid[tid] = self._wan_tracker.get_masked_secs(tid)
+                except Exception:
+                    pass
+            elif _wan_events_mod is not None:
+                # Standalone fallback: run the exact same shared pure blackout detector over the rolling window
+                sec_ok: Dict[str, Dict[int, bool]] = {}
+                for tid, dq in self.samples.items():
+                    if tid == "home_ont":
+                        continue
+                    smap: Dict[int, bool] = {}
+                    for ts_s, st, _ in dq:
+                        smap[int(ts_s)] = (st == "OK")
+                    if smap:
+                        sec_ok[tid] = smap
+                ont_sec_ok: Optional[Dict[int, bool]] = None
+                if ont_dq:
+                    ont_sec_ok = {int(ts_s): (st == "OK") for ts_s, st, _ in ont_dq}
+                wan_ids = [t for t in sec_ok.keys() if t not in dead_targets]
+                if len(wan_ids) >= _wan_events_mod.MIN_ACTIVE_WAN_TARGETS:
+                    wres = _wan_events_mod.detect_wan_blackouts(
+                        per_target_sec_ok=sec_ok,
+                        wan_target_ids=wan_ids,
+                        home_ont_sec_ok=ont_sec_ok,
+                    )
+                    for tid, mset in wres["per_target_reconnect_secs"].items():
+                        masked_by_tid[tid] = set(mset)
+                    now_sec = int(now_s)
+                    for ev in wres["outage_events"]:
+                        if ev["end_sec"] >= now_sec - 2:
+                            wan_state = "WAN_OUTAGE"
+                            break
+                    if wan_state == "OK":
+                        for ev in wres["reconnect_events"]:
+                            if ev["end_sec"] >= now_sec - 2:
+                                wan_state = "WAN_RECONNECT"
+                                break
+                    if wan_state == "OK":
+                        for ev in wres["intl_outage_events"]:
+                            if ev["end_sec"] >= now_sec - 2:
+                                wan_state = "INTL_OUTAGE"
+                                break
+
+            wan_paused = wan_state in ("WAN_RECONNECT", "WAN_OUTAGE", "INTL_OUTAGE")
+
+            # 2. Evaluate active EU final hosts (auto-excluding dead targets & masking short WAN reconnects)
             min_probes = max(12, self.window_s // 2)
             init_min_probes = max(12, int(round(self.window_s * 0.9)))
             active_eu = 0
@@ -350,17 +436,27 @@ class AdaptivePeakDetector:
             per_target_summary: Dict[str, Tuple[Optional[float], float, str]] = {}
 
             for tid in sorted(self.eu_targets):
+                if tid in dead_targets:
+                    continue
                 dq = self.samples.get(tid)
                 if dq:
                     seen_eu += 1
                     if len(dq) >= init_min_probes:
                         ready_init_eu += 1
-                if not dq or len(dq) < min_probes:
+                if not dq:
+                    continue
+                t_mask = masked_by_tid.get(tid)
+                eff_samples = (
+                    [(ts_s, st, r) for ts_s, st, r in dq if int(ts_s) not in t_mask]
+                    if t_mask
+                    else list(dq)
+                )
+                if len(eff_samples) < max(10, min_probes - (len(t_mask) if t_mask else 0)):
                     continue
                 active_eu += 1
-                n = len(dq)
-                n_to = sum(1 for _, st, _ in dq if st == "TIMEOUT")
-                rtts = sorted(r for _, st, r in dq if st == "OK" and r is not None)
+                n = len(eff_samples)
+                n_to = sum(1 for _, st, _ in eff_samples if st == "TIMEOUT")
+                rtts = sorted(r for _, st, r in eff_samples if st == "OK" and r is not None)
                 med = _percentile(rtts, 50.0) if rtts else None
                 spread = (_percentile(rtts, 90.0) - _percentile(rtts, 10.0)) if len(rtts) >= 12 else None
                 loss_pct = 100.0 * n_to / n
@@ -435,18 +531,21 @@ class AdaptivePeakDetector:
 
             peak_cond = (
                 lan_clean
+                and (not wan_paused)
                 and active_eu >= 1
                 and (degraded_eu >= need_deg)
                 and (trimmed_eu_loss >= 3.0 or severe_rtt_eu >= need_deg)
             )
             partial_cond = (
                 lan_clean
+                and (not wan_paused)
                 and active_eu >= 2
                 and (not peak_cond)
                 and (degraded_eu >= 2)
             )
             clean_cond = (
                 lan_clean
+                and (not wan_paused)
                 and active_eu >= 1
                 and (clean_eu >= need_clean)
                 and (trimmed_eu_loss <= 0.8)
@@ -458,6 +557,7 @@ class AdaptivePeakDetector:
 
             self.last_snapshot = {
                 "state": self.state,
+                "wan_state": wan_state,
                 "lan_clean": lan_clean,
                 "ont_loss": ont_loss,
                 "active_eu": active_eu,
@@ -474,7 +574,10 @@ class AdaptivePeakDetector:
                 "exit_age": (now_s - self.exit_streak_start) if self.exit_streak_start is not None else 0.0,
             }
 
-            if active_eu == 0:
+            if active_eu == 0 or wan_paused:
+                if wan_paused:
+                    self.enter_streak_start = None
+                    self.partial_streak_start = None
                 return None
 
             # Silent cold-start learning: ALWAYS wait a full window_s across active EU targets

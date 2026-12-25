@@ -2,7 +2,7 @@
 setlocal enabledelayedexpansion
 set PYTHONUTF8=1
 cd /d "%~dp0"
-title FTTH-DZ Peak Monitor v1.1
+title FTTH-DZ Peak Monitor v1.2
 
 set "C_RST="
 set "C_BLD="
@@ -103,7 +103,7 @@ goto :menu
 :select_lang
 cls
 echo !C_DIM!========================================================================!C_RST!
-echo   !C_BLD!!C_CYN!FTTH-DZ PEAK MONITOR v1.1!C_RST!  !C_DIM!-  Language / Langue!C_RST!
+echo   !C_BLD!!C_CYN!FTTH-DZ PEAK MONITOR v1.2!C_RST!  !C_DIM!-  Language / Langue!C_RST!
 echo !C_DIM!========================================================================!C_RST!
 echo.
 if not "!UI_LANG!"=="" goto :select_lang_change
@@ -184,7 +184,7 @@ if not "!PEAK_ALERT!"=="1" set "PEAK_ALERT=0"
 if /i "!UI_LANG!"=="fr" goto :menu_fr
 
 echo !C_DIM!========================================================================!C_RST!
-echo   !C_BLD!!C_CYN!FTTH-DZ PEAK MONITOR v1.1!C_RST!  !C_DIM!(Algerie Telecom FTTH)!C_RST!
+echo   !C_BLD!!C_CYN!FTTH-DZ PEAK MONITOR v1.2!C_RST!  !C_DIM!(Algerie Telecom FTTH)!C_RST!
 echo !C_DIM!========================================================================!C_RST!
 echo.
 echo   !C_BLD!!C_GRN![1] Start Peak-Hour Monitor!C_RST!        !C_DIM!(ENTER - default)!C_RST!
@@ -217,7 +217,7 @@ goto :dispatch_choice
 
 :menu_fr
 echo !C_DIM!========================================================================!C_RST!
-echo   !C_BLD!!C_CYN!FTTH-DZ PEAK MONITOR v1.1!C_RST!  !C_DIM!(FTTH Algerie Telecom)!C_RST!
+echo   !C_BLD!!C_CYN!FTTH-DZ PEAK MONITOR v1.2!C_RST!  !C_DIM!(FTTH Algerie Telecom)!C_RST!
 echo !C_DIM!========================================================================!C_RST!
 echo.
 echo   !C_BLD!!C_GRN![1] Demarrer la surveillance!C_RST!       !C_DIM!(ENTREE - par defaut)!C_RST!

@@ -1,10 +1,10 @@
 {
-  "version": "1.1.2",
+  "version": "1.2.0",
   "interval_seconds": 1.0,
   "timeout_ms": 1000,
   "payload_bytes": 32,
   "stagger_enabled": true,
-  "cf_trace_interval_seconds": 300,
+  "cf_trace_interval_seconds": 60,
   "route_snapshot_interval_seconds": 1800,
   "privacy_mask_public_ip": true,
   "logs_dir": "logs",
@@ -51,6 +51,7 @@
       "host": "mad-es-ping.vultr.com",
       "ip": "208.76.222.30",
       "layer": "eu_final",
+      "corridor": "es_madrid",
       "is_router_hop": false,
       "color": "#ec4899",
       "enabled": true
@@ -62,6 +63,7 @@
       "host": "proof.ovh.net",
       "ip": "141.95.207.211",
       "layer": "eu_final",
+      "corridor": "fr_paris",
       "is_router_hop": false,
       "color": "#c084fc",
       "enabled": true
@@ -73,6 +75,7 @@
       "host": "fra-de-ping.vultr.com",
       "ip": "108.61.210.117",
       "layer": "eu_final",
+      "corridor": "de_frankfurt",
       "is_router_hop": false,
       "color": "#f59e0b",
       "enabled": true
@@ -84,6 +87,7 @@
       "host": "ams-nl-ping.vultr.com",
       "ip": "108.61.198.102",
       "layer": "eu_final",
+      "corridor": "nl_amsterdam",
       "is_router_hop": false,
       "color": "#fb7185",
       "enabled": true
@@ -95,6 +99,7 @@
       "host": "fsn1-speed.hetzner.com",
       "ip": "78.46.170.2",
       "layer": "eu_final",
+      "corridor": "de_frankfurt",
       "is_router_hop": false,
       "color": "#14b8a6",
       "enabled": true
@@ -106,8 +111,21 @@
       "host": "155.133.246.34",
       "ip": "155.133.246.34",
       "layer": "eu_final",
+      "corridor": "es_madrid",
       "is_router_hop": false,
       "color": "#f43f5e",
+      "enabled": true
+    },
+    {
+      "id": "cs2_paris",
+      "label": "CS2 Paris (Valve SDR Official)",
+      "label_ar": "باريس — خادم فالف الرسمي",
+      "host": "185.25.182.18",
+      "ip": "185.25.182.18",
+      "layer": "eu_final",
+      "corridor": "fr_paris",
+      "is_router_hop": false,
+      "color": "#818cf8",
       "enabled": true
     },
     {
@@ -117,8 +135,21 @@
       "host": "155.133.226.68",
       "ip": "155.133.226.68",
       "layer": "eu_final",
+      "corridor": "de_frankfurt",
       "is_router_hop": false,
       "color": "#eab308",
+      "enabled": true
+    },
+    {
+      "id": "cs2_amsterdam",
+      "label": "CS2 Amsterdam (Valve SDR Official)",
+      "label_ar": "أمستردام — خادم فالف الرسمي",
+      "host": "155.133.248.37",
+      "ip": "155.133.248.37",
+      "layer": "eu_final",
+      "corridor": "nl_amsterdam",
+      "is_router_hop": false,
+      "color": "#2dd4bf",
       "enabled": true
     },
     {
@@ -128,20 +159,21 @@
       "host": "162.254.196.66",
       "ip": "162.254.196.66",
       "layer": "eu_final",
+      "corridor": "uk_london",
       "is_router_hop": false,
       "color": "#06b6d4",
       "enabled": true
     },
     {
       "id": "eu_orange_riot",
-      "label": "Orange AS5511 (Reference Hop)",
-      "label_ar": "أورانج — قفزة عبور مرجعية",
+      "label": "Orange AS5511 (Retired Router Hop)",
+      "label_ar": "أورانج — قفزة عبور متوقفة",
       "host": "193.251.132.201",
       "ip": "193.251.132.201",
       "layer": "eu_transit_hop",
       "is_router_hop": true,
       "color": "#f97316",
-      "enabled": true
+      "enabled": false
     },
     {
       "id": "eu_seabone",

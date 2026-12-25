@@ -31,7 +31,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Deque, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Sequence, Set, Tuple
 
 if os.name == "nt":
     import msvcrt
@@ -59,7 +59,12 @@ try:
 except Exception:
     _peak_alert_mod = None
 
-APP_VERSION = "1.1.2"
+try:
+    import wan_events as _wan_events_mod  # noqa: E402
+except Exception:
+    _wan_events_mod = None
+
+APP_VERSION = "1.2.0"
 
 
 def _peak_alert_pref_path(root_dir: Path) -> Path:
@@ -153,11 +158,18 @@ UI_TEXT: Dict[str, Dict[str, str]] = {
         "lbl_log": "Active Log",
         "lbl_write": "Disk Write",
         "lbl_alert": "Sound Alert [Beta]",
+        "lbl_corr_strip": "Corridors (60s worst)",
+        "lbl_wan": "WAN Events",
+        "wan_blackout_warn": "[!] ALL-WAN BLACKOUT, LOCAL LINK OK ({s}s) — monitoring recovery...",
+        "wan_outage_warn": "[!] WAN OUTAGE ACTIVE, LOCAL LINK OK ({s}s > 45s) — availability loss!",
+        "intl_outage_warn": "[!] INTERNATIONAL OUTAGE: Domestic OK, all EU targets unreachable!",
+        "corridor_down_warn": "[!] CORRIDOR UNREACHABLE: {corrs}",
         "alert_start_msg": "Peak Sound Alert [Beta]: PEAK HOURS STARTED!",
         "alert_end_msg": "Peak Sound Alert [Beta]: PEAK HOURS ENDED (EU clean)!",
         "alert_toggled_on": "Peak Sound Alert [Beta] turned ON.",
         "alert_toggled_off": "Peak Sound Alert [Beta] turned OFF.",
         "alert_test_msg": "Playing Peak-END test sound...",
+        "view_reset_msg": "Display view reset (raw CSV log untouched).",
         "st_checking": "checking...",
         "st_tracing": "tracing...",
         "st_init": "initializing...",
@@ -172,10 +184,12 @@ UI_TEXT: Dict[str, Dict[str, str]] = {
         "col_max": "60s MAX",
         "col_wloss": "60s LOSS",
         "col_tloss": "TOT LOSS",
+        "col_vloss": "VIEW LOSS",
+        "view_reset_bar": "View Reset: {dur} (since {hms} via [R] — CSV log holds full session)",
         "col_ttl": "TTL",
         "hop_note": "* = Transit router hop (reference only)",
         "alerts_hdr": "Recent Route/System Alerts:",
-        "ctrlc_hint": "[A] Sound Alert ON/OFF  |  [T] Test Sound  |  [Ctrl+C] Stop & Save",
+        "ctrlc_hint": "[A] Sound Alert ON/OFF  |  [T] Test Sound  |  [R] Reset View  |  [Ctrl+C] Stop & Save",
         "already_1": "\n[!] FTTH-DZ Peak Monitor is ALREADY running in another window!",
         "already_2": "    Running two instances at once can distort your ping measurements.",
         "already_3": "    To view graphs or export while it runs, choose [2] or [3] in start_monitor.bat.\n",
@@ -221,11 +235,18 @@ UI_TEXT: Dict[str, Dict[str, str]] = {
         "lbl_log": "Journal   ",
         "lbl_write": "Ecriture",
         "lbl_alert": "Alerte Sonore [Beta]",
+        "lbl_corr_strip": "Corridors (pire 60s)",
+        "lbl_wan": "Evenements WAN",
+        "wan_blackout_warn": "[!] COUPURE WAN GLOBALE, LIEN LOCAL OK ({s}s) — reprise en cours...",
+        "wan_outage_warn": "[!] PANNE WAN ACTIVE, LIEN LOCAL OK ({s}s > 45s) — perte de disponibilite !",
+        "intl_outage_warn": "[!] PANNE INTERNATIONALE : Local OK, toutes cibles EU injoignables !",
+        "corridor_down_warn": "[!] CORRIDOR INJOIGNABLE : {corrs}",
         "alert_start_msg": "Alerte Sonore [Beta] : DEBUT DE LA PERIODE DE PIC !",
         "alert_end_msg": "Alerte Sonore [Beta] : FIN DE PIC (retour normal EU) !",
         "alert_toggled_on": "Alerte Sonore [Beta] ACTIVEE (ON).",
         "alert_toggled_off": "Alerte Sonore [Beta] DESACTIVEE (OFF).",
         "alert_test_msg": "Test du son FIN DE PIC...",
+        "view_reset_msg": "Affichage reinitialise (journal CSV brut conserve).",
         "st_checking": "verification...",
         "st_tracing": "analyse...",
         "st_init": "initialisation...",
@@ -240,10 +261,12 @@ UI_TEXT: Dict[str, Dict[str, str]] = {
         "col_max": "MAX 60s",
         "col_wloss": "PERTE 60s",
         "col_tloss": "PERTE TOT",
+        "col_vloss": "PERTE VUE",
+        "view_reset_bar": "Vue reinit.: {dur} (depuis {hms} via [R] — journal CSV complet conserve)",
         "col_ttl": "TTL",
         "hop_note": "* = Saut routeur (reference uniquement)",
         "alerts_hdr": "Alertes recentes (route / systeme) :",
-        "ctrlc_hint": "[A] Alerte Sonore ON/OFF  |  [T] Tester Son  |  [Ctrl+C] Arreter",
+        "ctrlc_hint": "[A] Alerte Sonore ON/OFF  |  [T] Tester Son  |  [R] Reinit. Affichage  |  [Ctrl+C] Arreter",
         "already_1": "\n[!] FTTH-DZ Peak Monitor est DEJA en cours d'execution dans une autre fenetre !",
         "already_2": "    Lancer deux instances en meme temps peut fausser les mesures de ping.",
         "already_3": "    Pour voir le rapport ou exporter pendant le suivi, choisissez [2] ou [3] dans start_monitor.bat.\n",
@@ -799,13 +822,38 @@ class TargetState:
     last_rtt_ms: Optional[float] = None
     last_ttl: Optional[int] = None
     last_ts: str = ""
-    # Store tuples of (status_cat: "OK"|"TIMEOUT"|"REMOTE_ERR"|"ERR", rtt_ms)
-    window_60: Deque[Tuple[str, Optional[float]]] = field(default_factory=lambda: collections.deque(maxlen=60))
+    # Store tuples of (sec_int, status_cat: "OK"|"TIMEOUT"|"REMOTE_ERR"|"ERR", rtt_ms)
+    window_60: Deque[Tuple[int, str, Optional[float]]] = field(default_factory=lambda: collections.deque(maxlen=60))
+    # Bounded set of failed second timestamps for non-mutating WAN blackout mask intersection
+    failed_secs: Set[int] = field(default_factory=set)
+    # Display-only baseline offsets for manual [R] Reset View (keeps true session totals intact for meta/CSV)
+    disp_sent_base: int = 0
+    disp_timeouts_base: int = 0
+    disp_remote_base: int = 0
+    disp_local_base: int = 0
+    disp_reset_sec: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
 
-    def record(self, ts_str: str, result: PingResult) -> Optional[Tuple[int, int, bool]]:
+    def clear_window_60(self) -> None:
+        """Clear only the 60s rolling display window (e.g., on WAN recovery / IP change); keeps TOT counters intact."""
+        with self.lock:
+            self.window_60.clear()
+
+    def reset_display_counters(self, now_s: Optional[float] = None) -> None:
+        """Zero live display counters via baseline offset; keeps true session totals & CSV/meta untouched."""
+        sec_int = int(now_s if now_s is not None else time.time())
+        with self.lock:
+            self.window_60.clear()
+            self.disp_sent_base = self.sent
+            self.disp_timeouts_base = self.timeouts
+            self.disp_remote_base = self.remote_errors
+            self.disp_local_base = self.local_errors
+            self.disp_reset_sec = sec_int
+
+    def record(self, ts_str: str, result: PingResult, epoch_s: Optional[float] = None) -> Optional[Tuple[int, int, bool]]:
         """Update stats; return (old_ttl, new_ttl, across_restart) if TTL changed."""
         ttl_change: Optional[Tuple[int, int, bool]] = None
+        sec_int = int(epoch_s if epoch_s is not None else time.time())
         with self.lock:
             self.sent += 1
             self.last_status = result.status
@@ -819,49 +867,84 @@ class TargetState:
                     elif self.last_ttl is None and self.persisted_ttl is not None and result.ttl != self.persisted_ttl:
                         ttl_change = (self.persisted_ttl, result.ttl, True)
                     self.last_ttl = result.ttl
-                self.window_60.append(("OK", result.rtt_ms))
+                self.window_60.append((sec_int, "OK", result.rtt_ms))
             elif result.status == "TIMEOUT":
                 self.timeouts += 1
                 self.last_rtt_ms = None
-                self.window_60.append(("TIMEOUT", None))
+                self.window_60.append((sec_int, "TIMEOUT", None))
+                if len(self.failed_secs) < 25000:
+                    self.failed_secs.add(sec_int)
             elif result.status in REMOTE_ICMP_STATUSES:
                 self.remote_errors += 1
                 self.last_rtt_ms = None
-                self.window_60.append(("REMOTE_ERR", None))
+                self.window_60.append((sec_int, "REMOTE_ERR", None))
+                if len(self.failed_secs) < 25000:
+                    self.failed_secs.add(sec_int)
             else:
                 self.local_errors += 1
                 self.last_rtt_ms = None
-                self.window_60.append(("ERR", None))
+                self.window_60.append((sec_int, "ERR", None))
         return ttl_change
 
-    def snapshot(self) -> Dict[str, Any]:
+    def snapshot(self, masked_secs: Optional[Set[int]] = None) -> Dict[str, Any]:
         with self.lock:
+            mask = masked_secs or set()
             w = list(self.window_60)
-            w_rtts = [r for cat, r in w if cat == "OK" and r is not None]
-            w_to = sum(1 for cat, _ in w if cat in ("TIMEOUT", "REMOTE_ERR"))
-            w_err = sum(1 for cat, _ in w if cat == "ERR")
-            w_net = len(w) - w_err
-            w_loss_pct = (w_to / w_net * 100.0) if w_net > 0 else 0.0
+            w_eff = [(s, cat, r) for s, cat, r in w if s not in mask]
+            w_has_masked = len(w_eff) != len(w)
+            w_rtts = [r for _, cat, r in w_eff if cat == "OK" and r is not None]
+            w_to = sum(1 for _, cat, _ in w_eff if cat in ("TIMEOUT", "REMOTE_ERR"))
+            w_err = sum(1 for _, cat, _ in w_eff if cat == "ERR")
+            w_net = len(w_eff) - w_err
+            # Show clean 60s loss only when >= 20 valid unmasked seconds exist after masking (otherwise None -> "--")
+            w_loss_pct: Optional[float]
+            if w_net >= 20:
+                w_loss_pct = (w_to / w_net) * 100.0
+            elif (not w_has_masked) and w_net > 0:
+                # Fresh/warmup window with no masked blackout inside it: display normal rolling loss
+                w_loss_pct = (w_to / w_net) * 100.0
+            else:
+                w_loss_pct = None
             w_avg = (sum(w_rtts) / len(w_rtts)) if w_rtts else None
             w_max = max(w_rtts) if w_rtts else None
-            tot_net = self.sent - self.local_errors
-            tot_lost = self.timeouts + self.remote_errors
-            total_loss_pct = (tot_lost / tot_net * 100.0) if tot_net > 0 else 0.0
+
+            d_sent = max(0, self.sent - self.disp_sent_base)
+            d_to = max(0, self.timeouts - self.disp_timeouts_base)
+            d_rem = max(0, self.remote_errors - self.disp_remote_base)
+            d_loc = max(0, self.local_errors - self.disp_local_base)
+            tot_net_raw = max(0, d_sent - d_loc)
+            tot_lost_raw = d_to + d_rem
+            raw_total_loss_pct = (tot_lost_raw / tot_net_raw * 100.0) if tot_net_raw > 0 else 0.0
+
+            if mask:
+                eff_failed = (
+                    {x for x in self.failed_secs if x > self.disp_reset_sec}
+                    if self.disp_reset_sec > 0
+                    else self.failed_secs
+                )
+                masked_lost = min(tot_lost_raw, len(eff_failed.intersection(mask)))
+            else:
+                masked_lost = 0
+            clean_lost = max(0, tot_lost_raw - masked_lost)
+            clean_net = max(0, tot_net_raw - masked_lost)
+            total_loss_pct = (clean_lost / clean_net * 100.0) if clean_net > 0 else 0.0
             return {
                 "target_id": self.target_id,
                 "label": self.label,
                 "ip": self.ip,
                 "is_router_hop": self.is_router_hop,
-                "sent": self.sent,
-                "timeouts": self.timeouts,
-                "remote_errors": self.remote_errors,
-                "local_errors": self.local_errors,
+                "sent": d_sent,
+                "timeouts": d_to,
+                "remote_errors": d_rem,
+                "local_errors": d_loc,
                 "total_loss_pct": total_loss_pct,
+                "raw_total_loss_pct": raw_total_loss_pct,
                 "last_status": self.last_status,
                 "last_rtt_ms": self.last_rtt_ms,
                 "last_ttl": self.last_ttl,
                 "w_to": w_to,
                 "w_err": w_err,
+                "w_valid": w_net,
                 "w_loss_pct": w_loss_pct,
                 "w_avg": w_avg,
                 "w_max": w_max,
@@ -999,6 +1082,8 @@ def worker_loop(
     alerts_lock: threading.Lock,
     stop_event: threading.Event,
     alert_detector: Any = None,
+    wan_tracker: Any = None,
+    cf_wake_event: Optional[threading.Event] = None,
 ) -> None:
     """Dedicated per-target 1 Hz ping thread scheduled strictly on time.monotonic() with bounded catch-up."""
     tick_index = 0
@@ -1051,7 +1136,38 @@ def worker_loop(
                 ],
             )
 
-            ttl_change = target_state.record(ts_str, result)
+            ttl_change = target_state.record(ts_str, result, epoch_s=send_ts)
+            if wan_tracker is not None:
+                try:
+                    closed_wan_ev = wan_tracker.ingest(
+                        target_state.target_id,
+                        send_ts,
+                        result.status == "OK",
+                        mono_s=send_mono,
+                    )
+                    if closed_wan_ev is not None:
+                        meta_writer.write_event(
+                            "wan_blackout",
+                            {
+                                "session_id": session_id,
+                                "kind": closed_wan_ev["kind"],
+                                "duration_s": closed_wan_ev["duration_s"],
+                                "home_ont_ok": closed_wan_ev["home_ont_ok"],
+                                "home_ont_ok_ratio": closed_wan_ev.get("home_ont_ok_ratio"),
+                            },
+                            wall_ts=send_ts,
+                        )
+                        kind_lbl = (
+                            f"All-WAN blackout, local link OK ({closed_wan_ev['duration_s']}s)"
+                            if closed_wan_ev["kind"] == "WAN_RECONNECT"
+                            else f"WAN OUTAGE, local link OK ({closed_wan_ev['duration_s']}s)"
+                        )
+                        with alerts_lock:
+                            alerts.append(f"[{ts_str[11:19]}] {kind_lbl}")
+                        if cf_wake_event is not None:
+                            cf_wake_event.set()
+                except Exception:
+                    pass
             if alert_detector is not None:
                 try:
                     alert_detector.ingest(send_ts, target_state.target_id, result.status, result.rtt_ms)
@@ -1127,14 +1243,20 @@ def cf_trace_loop(
     alerts: Deque[str],
     alerts_lock: threading.Lock,
     stop_event: threading.Event,
+    cf_wake_event: Optional[threading.Event] = None,
+    states: Optional[List[TargetState]] = None,
+    route_state: Optional[Dict[str, Any]] = None,
+    route_lock: Optional[threading.Lock] = None,
 ) -> None:
     """Periodically poll Cloudflare cdn-cgi/trace for ALG <-> ORN shifts, IP changes, clock drift, and VPN/WARP."""
     last_colo: Optional[str] = None
     last_raw_ip: Optional[str] = None
     last_logged_ip: Optional[str] = None
     first_check = True
+    last_poll_mono: float = -1e9
 
     while not stop_event.is_set():
+        last_poll_mono = time.monotonic()
         t_before = time.time()
         data = fetch_cloudflare_trace(timeout_s=4.0)
         t_after = time.time()
@@ -1215,6 +1337,15 @@ def cf_trace_loop(
                 suffix = " (across restart)" if ip_changed_restart else ""
                 with alerts_lock:
                     alerts.append(f"[{ts_str[11:19]}] Public IP changed ({last_logged_ip or '?'} -> {logged_ip}){suffix}")
+                if not ip_changed_restart:
+                    if states is not None:
+                        for st_item in states:
+                            if st_item.layer != "control":
+                                st_item.clear_window_60()
+                    if route_state is not None and route_lock is not None:
+                        with route_lock:
+                            route_state.pop("hop2_ip", None)
+                            route_state.pop("transits", None)
             if clock_offset_s is not None and abs(clock_offset_s) > 15.0:
                 with alerts_lock:
                     alerts.append(f"[{ts_str[11:19]}] PC clock drift vs Cloudflare: {clock_offset_s:+.1f}s")
@@ -1231,8 +1362,20 @@ def cf_trace_loop(
                 wall_ts=now,
             )
 
-        if stop_event.wait(interval_s):
-            break
+        # Wait up to interval_s, or wake early (~3s after WAN recovery, rate-limited >= 15s)
+        wait_deadline = time.monotonic() + interval_s
+        while not stop_event.is_set():
+            rem = wait_deadline - time.monotonic()
+            if rem <= 0:
+                break
+            if cf_wake_event is not None and cf_wake_event.is_set():
+                cf_wake_event.clear()
+                if (time.monotonic() - last_poll_mono) >= 15.0:
+                    if stop_event.wait(3.0):
+                        return
+                    break
+            if stop_event.wait(min(1.0, rem)):
+                return
 
 
 def periodic_route_loop(
@@ -1244,6 +1387,113 @@ def periodic_route_loop(
     route_ctrl.run_once("startup", force=True)
     while not stop_event.wait(interval_s):
         route_ctrl.run_once("periodic_30m", force=True)
+
+
+_CORRIDOR_DISPLAY_ORDER: Tuple[Tuple[str, str], ...] = (
+    ("es_madrid", "ES"),
+    ("fr_paris", "FR"),
+    ("de_frankfurt", "DE"),
+    ("nl_amsterdam", "NL"),
+    ("uk_london", "UK"),
+)
+
+
+def compute_live_corridor_strip(
+    states: Sequence[TargetState],
+    corridor_map: Dict[str, str],
+    wan_tracker: Any = None,
+    dead_targets: Sequence[str] = (),
+    unreachable_corridors: Sequence[str] = (),
+) -> List[Dict[str, Any]]:
+    """Purely descriptive 60s per-corridor summary showing each corridor's worst active member (no baseline/verdict)."""
+    dead_set = set(dead_targets)
+    unreach_set = set(unreachable_corridors)
+    by_corr: Dict[str, List[Dict[str, Any]]] = {}
+    for st in states:
+        if st.layer != "eu_final" or st.target_id in dead_set:
+            continue
+        corr = corridor_map.get(st.target_id)
+        if not corr:
+            continue
+        t_mask = wan_tracker.get_masked_secs(st.target_id) if wan_tracker is not None else None
+        snap = st.snapshot(masked_secs=t_mask)
+        if snap["w_loss_pct"] is None and snap["w_avg"] is None:
+            continue
+        by_corr.setdefault(corr, []).append({
+            "target_id": st.target_id,
+            "loss_pct": float(snap["w_loss_pct"] or 0.0),
+            "avg_ms": snap["w_avg"],
+        })
+
+    items: List[Dict[str, Any]] = []
+    for corr, code in _CORRIDOR_DISPLAY_ORDER:
+        if corr in unreach_set:
+            items.append({
+                "corridor": corr,
+                "code": code,
+                "status": "DOWN",
+                "loss_pct": 100.0,
+                "avg_ms": None,
+                "worst_target_id": None,
+                "member_count": len(by_corr.get(corr, ())),
+            })
+            continue
+        members = by_corr.get(corr)
+        if not members:
+            continue
+        worst = max(members, key=lambda m: (m["loss_pct"], float(m["avg_ms"] or 0.0)))
+        loss = worst["loss_pct"]
+        status = "BAD" if loss >= 5.0 else ("WARN" if loss >= 2.0 else "OK")
+        items.append({
+            "corridor": corr,
+            "code": code,
+            "status": status,
+            "loss_pct": round(loss, 1),
+            "avg_ms": round(float(worst["avg_ms"]), 0) if worst["avg_ms"] is not None else None,
+            "worst_target_id": worst["target_id"],
+            "member_count": len(members),
+        })
+    return items
+
+
+def format_corridor_strip(corridor_items: Sequence[Dict[str, Any]], use_ansi: bool = False) -> str:
+    """Format purely descriptive 60s worst-member corridor strip (ES | FR | DE | NL | UK)."""
+    if not corridor_items:
+        return ""
+    RST = "\x1b[0m" if use_ansi else ""
+    BOLD = "\x1b[1m" if use_ansi else ""
+    GREEN = "\x1b[32m" if use_ansi else ""
+    YELLOW = "\x1b[33m" if use_ansi else ""
+    RED = "\x1b[31m" if use_ansi else ""
+
+    parts: List[str] = []
+    for item in corridor_items:
+        code = str(item.get("code", "?"))
+        st = str(item.get("status", "OK"))
+        avg_ms = item.get("avg_ms")
+        loss = float(item.get("loss_pct") or 0.0)
+        worst_id = item.get("worst_target_id")
+        mcnt = int(item.get("member_count") or 0)
+
+        if st == "DOWN":
+            txt = f"{code} DOWN!"
+        else:
+            segs: List[str] = [code]
+            if avg_ms is not None:
+                segs.append(f"{float(avg_ms):.0f}ms")
+            if loss >= 1.0:
+                segs.append(f"{loss:.0f}%")
+            if mcnt >= 2 and loss >= 2.0 and worst_id:
+                segs.append(f"({worst_id})")
+            txt = " ".join(segs)
+
+        if st in ("BAD", "DOWN"):
+            parts.append(f"{BOLD}{RED}{txt}{RST}")
+        elif st == "WARN":
+            parts.append(f"{YELLOW}{txt}{RST}")
+        else:
+            parts.append(f"{GREEN}{txt}{RST}")
+    return " | ".join(parts)
 
 
 def render_dashboard(
@@ -1262,6 +1512,11 @@ def render_dashboard(
     lang: str = "en",
     alert_detector: Any = None,
     alert_enabled: bool = False,
+    wan_tracker: Any = None,
+    corridor_map: Optional[Dict[str, str]] = None,
+    wan_disp_offset: Optional[Dict[str, int]] = None,
+    view_reset_mono: Optional[float] = None,
+    view_reset_hms: Optional[str] = None,
 ) -> None:
     """Render clean live 1 Hz console summary."""
     tr = UI_TEXT.get(lang, UI_TEXT["en"])
@@ -1305,12 +1560,25 @@ def render_dashboard(
     else:
         write_txt = f"{GREEN}{tr['st_ok_ago'].format(s=int(write_age))}{RST}"
 
+    wan_snap: Dict[str, Any] = wan_tracker.status_snapshot() if wan_tracker is not None else {}
+    dead_targets: Set[str] = set(wan_snap.get("dead_targets", ()))
+    unreach_corrs: List[str] = list(wan_snap.get("unreachable_corridors", ()))
+
     lines: List[str] = []
     lines.append(f"{BOLD}{CYAN}{tr['dash_title'].format(ver=APP_VERSION)}{RST}")
     if vpn_or_warp:
         lines.append(f"{BOLD}{RED}{tr['vpn_warn'].format(loc=loc)}{RST}")
     if isinstance(clock_offset_s, (int, float)) and abs(clock_offset_s) > 15.0:
         lines.append(f"{BOLD}{YELLOW}{tr['clock_warn'].format(off=clock_offset_s)}{RST}")
+    w_act = wan_snap.get("active_state", "OK")
+    if w_act == "WAN_RECONNECT":
+        lines.append(f"{BOLD}{YELLOW}{tr['wan_blackout_warn'].format(s=wan_snap.get('active_duration_s', 0))}{RST}")
+    elif w_act == "WAN_OUTAGE":
+        lines.append(f"{BOLD}{RED}{tr['wan_outage_warn'].format(s=wan_snap.get('active_duration_s', 0))}{RST}")
+    elif w_act == "INTL_OUTAGE":
+        lines.append(f"{BOLD}{RED}{tr['intl_outage_warn']}{RST}")
+    if unreach_corrs:
+        lines.append(f"{BOLD}{RED}{tr['corridor_down_warn'].format(corrs=', '.join(unreach_corrs))}{RST}")
     lines.append(
         f"{tr['lbl_time']}: {BOLD}{now_dt.strftime('%Y-%m-%d %H:%M:%S')}{RST}  |  "
         f"{tr['lbl_uptime']}: {h:02d}:{m:02d}:{s:02d}  |  "
@@ -1347,16 +1615,54 @@ def render_dashboard(
                 a_col = f"{YELLOW}ON (LEARNING{rem_tag}){RST}"
         alert_suffix = f"  |  {tr['lbl_alert']}: {a_col}"
     lines.append(f"{tr['lbl_log']}: {DIM}logs\\{csv_name}{RST}  |  {tr['lbl_write']}: {write_txt}{alert_suffix}")
+    if corridor_map:
+        corr_items = compute_live_corridor_strip(
+            states,
+            corridor_map,
+            wan_tracker=wan_tracker,
+            dead_targets=dead_targets,
+            unreachable_corridors=unreach_corrs,
+        )
+        corr_line = format_corridor_strip(corr_items, use_ansi=use_ansi)
+        if corr_line:
+            lines.append(f"{tr['lbl_corr_strip']}: {corr_line}")
+
+    w_off = wan_disp_offset or {}
+    short_cnt = max(0, int(wan_snap.get("short_blackout_count", 0) or 0) - int(w_off.get("short_cnt", 0) or 0))
+    short_s = max(0, int(wan_snap.get("short_blackout_total_s", 0) or 0) - int(w_off.get("short_s", 0) or 0))
+    outage_cnt = max(0, int(wan_snap.get("wan_outage_count", 0) or 0) - int(w_off.get("outage_cnt", 0) or 0))
+    outage_s = max(0, int(wan_snap.get("wan_outage_total_s", 0) or 0) - int(w_off.get("outage_s", 0) or 0))
+    if short_cnt > 0 or outage_cnt > 0:
+        # Compute raw aggregate EU loss transparently alongside clean loss
+        eu_snaps_raw = [st.snapshot() for st in states if st.layer == "eu_final" and st.target_id not in dead_targets]
+        raw_eu_pct = (sum(s["raw_total_loss_pct"] for s in eu_snaps_raw) / len(eu_snaps_raw)) if eu_snaps_raw else 0.0
+        wan_parts = []
+        if short_cnt > 0:
+            wan_parts.append(f"{short_cnt} short ({short_s}s masked)")
+        if outage_cnt > 0:
+            wan_parts.append(f"{RED}{outage_cnt} WAN OUTAGE ({outage_s}s){RST}")
+        lines.append(f"{tr['lbl_wan']}: {' | '.join(wan_parts)}  |  {DIM}Raw EU TOT: {raw_eu_pct:.2f}%{RST}")
+
+    if view_reset_mono is not None:
+        v_s = max(0, int(time.monotonic() - view_reset_mono))
+        vh, vrem = divmod(v_s, 3600)
+        vm, vs = divmod(vrem, 60)
+        v_dur = f"{vh:02d}:{vm:02d}:{vs:02d}"
+        lines.append(f"{YELLOW}{tr['view_reset_bar'].format(dur=v_dur, hms=view_reset_hms or '--:--:--')}{RST}")
+
+    tloss_hdr = tr["col_vloss"] if view_reset_mono is not None else tr["col_tloss"]
     lines.append("-" * 98)
     lines.append(
         f"{tr['col_target']:<18} {tr['col_ip']:<16} {tr['col_last']:>9} {tr['col_avg']:>9} {tr['col_max']:>9} "
-        f"{tr['col_wloss']:>11} {tr['col_tloss']:>10} {tr['col_ttl']:>5}"
+        f"{tr['col_wloss']:>11} {tloss_hdr:>10} {tr['col_ttl']:>5}"
     )
     lines.append("-" * 98)
 
     for st in states:
-        snap = st.snapshot()
-        tag = f"{snap['target_id']}{'*' if snap['is_router_hop'] else ''}"
+        t_mask = wan_tracker.get_masked_secs(st.target_id) if (wan_tracker is not None and st.layer != "control") else None
+        snap = st.snapshot(masked_secs=t_mask)
+        is_dead = st.target_id in dead_targets
+        tag = f"{snap['target_id']}{'*' if snap['is_router_hop'] else (' [DEAD]' if is_dead else '')}"
 
         if snap["last_status"] == "OK" and snap["last_rtt_ms"] is not None:
             rtt = snap["last_rtt_ms"]
@@ -1373,8 +1679,12 @@ def render_dashboard(
         max_str = f"{snap['w_max']:.0f}ms" if snap["w_max"] is not None else "--"
 
         w_loss = snap["w_loss_pct"]
-        c_loss = GREEN if w_loss == 0 else (YELLOW if w_loss < 3.0 else RED)
-        w_loss_str = f"{w_loss:5.1f}%({snap['w_to']})"
+        if w_loss is None:
+            c_loss = DIM
+            w_loss_str = "--"
+        else:
+            c_loss = GREEN if w_loss == 0 else (YELLOW if w_loss < 3.0 else RED)
+            w_loss_str = f"{w_loss:5.1f}%({snap['w_to']})"
 
         t_loss = snap["total_loss_pct"]
         c_tloss = GREEN if t_loss == 0 else (YELLOW if t_loss < 2.0 else RED)
@@ -1566,7 +1876,7 @@ def main() -> int:
         trace_probe_targets = [
             (s.target_id, s.ip)
             for s in states
-            if s.layer in ("domestic_cdn", "eu_final")
+            if s.layer in ("domestic_cdn", "domestic_host", "eu_final")
         ]
         route_ctrl: Optional[RouteSnapshotController] = None
         if not args.skip_trace and trace_probe_targets:
@@ -1579,12 +1889,34 @@ def main() -> int:
                 min_force_gap_s=60.0,
             )
 
+        cfg_map_local = {t["id"]: t for t in cfg.get("targets", []) if isinstance(t, dict) and t.get("id")}
+        corridor_map = (
+            _wan_events_mod.get_corridor_map(cfg_map_local)
+            if _wan_events_mod is not None
+            else {}
+        )
+        eu_ids = [s.target_id for s in states if s.layer == "eu_final"]
+        wan_ids = [s.target_id for s in states if s.layer != "control" and not s.is_router_hop]
+        wan_tracker: Any = None
+        if _wan_events_mod is not None and wan_ids:
+            try:
+                wan_tracker = _wan_events_mod.LiveWanTracker(
+                    wan_target_ids=wan_ids,
+                    eu_target_ids=eu_ids,
+                    corridor_map=corridor_map,
+                )
+            except Exception:
+                wan_tracker = None
+
+        cf_wake_event = threading.Event()
+
         alert_enabled = bool(args.peak_alert) or load_peak_alert_pref(root_dir)
         alert_detector: Any = None
         if _peak_alert_mod is not None:
             try:
-                eu_ids = [s.target_id for s in states if s.layer == "eu_final"]
                 alert_detector = _peak_alert_mod.AdaptivePeakDetector(eu_targets=eu_ids)
+                if wan_tracker is not None:
+                    alert_detector.attach_wan_tracker(wan_tracker)
                 alert_detector.seed_from_logs(logs_dir)
                 if alert_enabled:
                     _peak_alert_mod.prewarm_audio()
@@ -1615,6 +1947,8 @@ def main() -> int:
                     alerts_lock,
                     stop_event,
                     alert_detector,
+                    wan_tracker,
+                    cf_wake_event,
                 ),
                 daemon=True,
             )
@@ -1636,6 +1970,10 @@ def main() -> int:
                 alerts,
                 alerts_lock,
                 stop_event,
+                cf_wake_event,
+                states,
+                route_state,
+                route_lock,
             ),
             daemon=True,
         )
@@ -1666,6 +2004,10 @@ def main() -> int:
             print(f"Monitoring {n_targets} targets (gateway={gateway_auto_ip}) -> {logs_dir}")
 
         can_poll_keys = (not args.quiet) and (msvcrt is not None) and sys.stdin.isatty()
+        prev_wan_state = "OK"
+        wan_disp_offset: Dict[str, int] = {"short_cnt": 0, "short_s": 0, "outage_cnt": 0, "outage_s": 0}
+        view_reset_mono: Optional[float] = None
+        view_reset_hms: Optional[str] = None
         try:
             while not stop_event.is_set():
                 if args.duration > 0 and (time.monotonic() - start_mono) >= args.duration:
@@ -1685,6 +2027,18 @@ def main() -> int:
                                 alerts.append(f"[{datetime.now().strftime('%H:%M:%S')}] {tr['alert_end_msg']}")
                     except Exception:
                         pass
+                if wan_tracker is not None:
+                    try:
+                        ws = wan_tracker.status_snapshot()
+                        cur_wan_state = str(ws.get("active_state", "OK"))
+                        if prev_wan_state in ("WAN_RECONNECT", "WAN_OUTAGE", "INTL_OUTAGE") and cur_wan_state == "OK":
+                            # Auto-clear 60s rolling window on WAN recovery so live table shows pure new-IP stats
+                            for st_item in states:
+                                if st_item.layer != "control":
+                                    st_item.clear_window_60()
+                        prev_wan_state = cur_wan_state
+                    except Exception:
+                        pass
                 if not args.quiet:
                     render_dashboard(
                         start_mono,
@@ -1702,6 +2056,11 @@ def main() -> int:
                         lang=ui_lang,
                         alert_detector=alert_detector,
                         alert_enabled=alert_enabled,
+                        wan_tracker=wan_tracker,
+                        corridor_map=corridor_map,
+                        wan_disp_offset=wan_disp_offset,
+                        view_reset_mono=view_reset_mono,
+                        view_reset_hms=view_reset_hms,
                     )
                 if can_poll_keys:
                     for _ in range(10):
@@ -1735,6 +2094,22 @@ def main() -> int:
                                     _peak_alert_mod.play_bt_chime("peak_end", async_play=True)
                                     with alerts_lock:
                                         alerts.append(f"[{datetime.now().strftime('%H:%M:%S')}] {tr['alert_test_msg']}")
+                                    triggered = True
+                                elif low_k == "r":
+                                    now_r = time.time()
+                                    view_reset_mono = time.monotonic()
+                                    view_reset_hms = datetime.now().strftime("%H:%M:%S")
+                                    for st_item in states:
+                                        st_item.reset_display_counters(now_r)
+                                    if wan_tracker is not None:
+                                        ws_r = wan_tracker.status_snapshot()
+                                        wan_disp_offset["short_cnt"] = int(ws_r.get("short_blackout_count", 0) or 0)
+                                        wan_disp_offset["short_s"] = int(ws_r.get("short_blackout_total_s", 0) or 0)
+                                        wan_disp_offset["outage_cnt"] = int(ws_r.get("wan_outage_count", 0) or 0)
+                                        wan_disp_offset["outage_s"] = int(ws_r.get("wan_outage_total_s", 0) or 0)
+                                    with alerts_lock:
+                                        alerts.clear()
+                                        alerts.append(f"[{view_reset_hms}] {tr['view_reset_msg']}")
                                     triggered = True
                             if triggered:
                                 break
